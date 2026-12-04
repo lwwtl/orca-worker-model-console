@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
-export const MCP_VERSION = '1.0.0'
+export const MCP_VERSION = '1.1.0'
 
 const FALLBACK_DEFAULT_CONFIG = {
   version: 1,

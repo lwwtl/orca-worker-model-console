@@ -2,6 +2,13 @@
 
 All notable changes to **Worker Model Console** are documented in this file.
 
+## [1.1.0] - 2026-12-04
+
+### Added
+- **New-User Quick Start Guide**: Compact 3-step onboarding card on the dashboard that walks first-time users through built-in MCP readiness, one-click Bot `SOUL.md` wiring, and initial model/Skill setup — automatically hiding once all steps are complete (with dismiss & reopen support).
+- **Hot-Reload & Version Update Banner**: Automatically detects plugin version upgrades against stored `plugin.lastSeenVersion`, reports auto-synced MCP runtime status, and offers one-click **`Sync all now`** (`integration.syncAll`) when installed Skills or Bot `SOUL.md` rules have newer managed versions.
+- **Plugin Version Display**: Displays the active plugin version under **Settings → App → Environment & Catalog**.
+
 ## [1.0.0] - 2026-12-04
 
 Initial open-source release for the Orca Community Plugin Catalog.

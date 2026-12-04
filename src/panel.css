@@ -149,6 +149,38 @@ small, .mut { color: var(--mut); }
 .alert.warn { background: color-mix(in srgb, var(--warn) 18%, var(--card)); border-color: color-mix(in srgb, var(--warn) 65%, transparent); color: var(--fg); }
 .toast > span, .alert > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 
+/* ───────── 热更新提示横幅与新用户引导卡 ───────── */
+.upd-banner {
+  display: flex; flex-direction: column; gap: 7px; padding: 10px 11px; border-radius: 10px;
+  background: color-mix(in srgb, var(--acc) 12%, var(--card));
+  border: 1px solid color-mix(in srgb, var(--acc) 52%, var(--bd));
+  box-shadow: inset 3px 0 0 var(--acc);
+  animation: unfold 0.24s var(--ease) both; transform-origin: top;
+}
+.upd-banner .upd-title { font-size: 12.5px; font-weight: 650; color: var(--fg); }
+.guide-card {
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 11px; border-radius: 11px;
+  background: var(--card); border: 1px solid color-mix(in srgb, var(--acc) 42%, var(--bd));
+}
+.guide-step {
+  display: flex; align-items: flex-start; gap: 8px; padding-top: 7px;
+  border-top: 1px solid color-mix(in srgb, var(--bd) 55%, transparent);
+}
+.guide-step:first-of-type { padding-top: 2px; border-top: 0; }
+.step-dot {
+  flex: none; width: 18px; height: 18px; border-radius: 50%; margin-top: 1px;
+  display: inline-grid; place-items: center; font-size: 10.5px; font-weight: 650;
+  background: var(--main); color: var(--mut); border: 1px solid var(--bd);
+}
+.step-dot.done {
+  background: color-mix(in srgb, var(--ok) 30%, var(--card));
+  border-color: color-mix(in srgb, var(--ok) 70%, transparent);
+  color: var(--ok-fg);
+}
+.step-dot svg { width: 11px; height: 11px; }
+.guide-step-title { font-size: 12px; font-weight: 600; color: var(--fg); }
+.guide-step.done .guide-step-title { color: var(--mut); }
+
 /* ───────── 主卡 ───────── */
 .main {
   display: flex; align-items: center; justify-content: space-between; gap: 12px;

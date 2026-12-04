@@ -567,7 +567,7 @@ function switchField(label: string, on: string, checked: boolean, extra: Record<
 function hasIntegrationAttention(snap: DashboardSnapshot): boolean {
   if (!snap.integration.mcpReady) return true
   if (snap.integration.skills.some((s) => s.state === 'outdated')) return true
-  return snap.bots.some((b) => b.online && b.hasSoulFile && b.soulStatus === 'none')
+  return snap.bots.some((b) => b.online && b.hasSoulFile && (b.soulStatus === 'none' || b.soulStatus === 'outdated'))
 }
 
 function openSettings(tab?: SettingsTab, focusId?: string): void {
@@ -642,6 +642,115 @@ function poolBody(poolId: QuotaPoolId, provider: QuotaProviderState | undefined,
   if (!pool) return `<small class="xs">${esc(d.noPoolData)}</small>`
   const wins = pool.windows.length > 0 ? `<div class="wins ${pool.windows.length > 1 ? 'two' : ''}">${pool.windows.map((w) => windowView(w, d)).join('')}</div>` : ''
   return wins + moneyView(pool, d)
+}
+
+// ───────────────────────── 热更新横幅与新用户引导 ─────────────────────────
+
+function updateBanner(snap: DashboardSnapshot, d: Dict): string {
+  if (!snap.updatedFromVersion) return ''
+  const outdatedSkills = snap.integration.skills.filter((s) => s.state === 'outdated').length
+  const outdatedBots = snap.bots.filter(
+    (b) => b.online && b.hasSoulFile && (b.soulStatus === 'outdated' || b.soulStatus === 'legacy')
+  ).length
+  const hasPending = outdatedSkills > 0 || outdatedBots > 0
+  const detail = `${d.updatedAutoMcp(snap.mcpRuntimeUpdated)} ${
+    hasPending ? d.updatedPendingItems(outdatedSkills, outdatedBots) : d.updatedAllFresh
+  }`
+  const actions = hasPending
+    ? `<div class="row wrap end">
+        ${button(d.openIntegrationSettings, 'open-soul-sec')}
+        ${button(d.gotIt, 'ack-update', { disabled: ui.busy })}
+        ${button(d.syncAllNow, 'sync-all-integration', { cls: 'primary', icon: ICON.check, disabled: ui.busy })}
+      </div>`
+    : `<div class="row end">${button(d.gotIt, 'ack-update', { cls: 'outline', disabled: ui.busy })}</div>`
+
+  return `<section class="upd-banner" data-key="update-banner" role="status">
+    <div class="row between wrap">
+      <div class="row wrap">
+        <span class="upd-title">${esc(d.updatedTitle(snap.pluginVersion))}</span>
+        <span class="tag acc-pill">${esc(`v${snap.updatedFromVersion} → v${snap.pluginVersion}`)}</span>
+      </div>
+      <button type="button" class="ib sm" data-act="ack-update" title="${esc(d.close)}" aria-label="${esc(d.close)}"${attrs({ disabled: ui.busy })}>${ICON.close}</button>
+    </div>
+    <span class="faint">${esc(detail)}</span>
+    ${actions}
+  </section>`
+}
+
+function onboardingCard(snap: DashboardSnapshot, d: Dict): string {
+  if (ui.prefs.onboardingDismissed || ui.reordering) return ''
+  const localBots = snap.bots.filter((b) => b.online && b.hasSoulFile)
+  const pendingBots = localBots.filter((b) => b.soulStatus !== 'managed')
+  const mcpDone = snap.integration.mcpReady
+  const soulDone = localBots.length === 0 || pendingBots.length === 0
+  const configDone = snap.configExists
+  const hasAnySkill = snap.integration.skills.some((s) => s.state === 'current' || s.state === 'outdated')
+
+  // 所有核心接入已完成时自动隐藏，不打扰日常使用
+  if (mcpDone && soulDone && configDone) return ''
+
+  const doneCount = Number(mcpDone) + Number(soulDone) + Number(configDone)
+  const batchMode: 'wire' | 'upgrade' | 'sync' = pendingBots.every((b) => b.soulStatus === 'none')
+    ? 'wire'
+    : pendingBots.every((b) => b.soulStatus === 'legacy' || b.soulStatus === 'outdated')
+      ? 'upgrade'
+      : 'sync'
+
+  const stepDot = (done: boolean, num: number) =>
+    `<span class="step-dot ${done ? 'done' : ''}" aria-hidden="true">${done ? ICON.check : num}</span>`
+
+  const step1Action = mcpDone ? '' : button(d.retry, 'refresh', { cls: 'outline', disabled: ui.busy || ui.refreshing })
+  const step2Desc =
+    localBots.length === 0
+      ? d.guideStepSoulNoBots
+      : pendingBots.length === 0
+        ? d.guideStepSoulDone(localBots.length)
+        : d.guideStepSoulPending(pendingBots.length)
+  const step2Action =
+    pendingBots.length > 0
+      ? button(d.soulWireAllAction(batchMode, pendingBots.length), 'bot-wire-all', {
+          cls: 'primary',
+          icon: ICON.check,
+          disabled: ui.busy
+        })
+      : ''
+  const step3Action = !hasAnySkill
+    ? button(d.guideInstallSkill, 'skill-install', { cls: 'outline', data: { target: 'agents' }, disabled: ui.busy })
+    : ''
+
+  return `<section class="guide-card enter" data-key="onboarding" style="--i:1">
+    <div class="row between">
+      <div class="row">
+        <span class="set-card-title">${esc(d.guideTitle)}</span>
+        <span class="tag acc-pill">${esc(d.guideProgress(doneCount, 3))}</span>
+      </div>
+      ${button(d.guideDismiss, 'dismiss-onboarding')}
+    </div>
+    <div class="guide-step ${mcpDone ? 'done' : ''}">
+      ${stepDot(mcpDone, 1)}
+      <div class="grow stack tight">
+        <span class="guide-step-title">${esc(d.guideStepMcpTitle)}</span>
+        <span class="faint">${esc(d.guideStepMcpDesc(mcpDone))}</span>
+      </div>
+      ${step1Action}
+    </div>
+    <div class="guide-step ${soulDone ? 'done' : ''}">
+      ${stepDot(soulDone, 2)}
+      <div class="grow stack tight">
+        <span class="guide-step-title">${esc(d.guideStepSoulTitle)}</span>
+        <span class="faint">${esc(step2Desc)}</span>
+      </div>
+      ${step2Action}
+    </div>
+    <div class="guide-step ${configDone ? 'done' : ''}">
+      ${stepDot(configDone, 3)}
+      <div class="grow stack tight">
+        <span class="guide-step-title">${esc(d.guideStepStartTitle)}</span>
+        <span class="faint">${esc(configDone ? d.guideStepStartDone : d.guideStepStartPending(hasAnySkill))}</span>
+      </div>
+      ${step3Action}
+    </div>
+  </section>`
 }
 
 // ───────────────────────── 主卡与总览 ─────────────────────────
@@ -1426,7 +1535,13 @@ function settingsIntegrationTab(snap: DashboardSnapshot, d: Dict): string {
     }
   </div>`
 
-  return `<div class="stack enter" data-key="tab-integration">${mcpCard}${soulCard}${skillCard}${cliCard}</div>`
+  const onboardingNeeded = !snap.integration.mcpReady || pendingBots.length > 0 || !snap.configExists
+  const reopenGuide =
+    ui.prefs.onboardingDismissed && onboardingNeeded
+      ? `<div class="row end">${button(d.guideReopen, 'reopen-onboarding', { cls: 'link' })}</div>`
+      : ''
+
+  return `<div class="stack enter" data-key="tab-integration">${mcpCard}${soulCard}${skillCard}${cliCard}${reopenGuide}</div>`
 }
 
 function settingsAppearanceTab(snap: DashboardSnapshot, d: Dict): string {
@@ -1461,6 +1576,8 @@ function settingsAppearanceTab(snap: DashboardSnapshot, d: Dict): string {
       <small>${esc(d.secEnvDesc(snap.agents.length, totalModels))}</small>
     </div>
     <dl class="kv">
+      <dt>${esc(d.pluginVersionLabel)}</dt>
+      <dd><code>v${esc(snap.pluginVersion)}</code></dd>
       <dt>${esc(d.configFileLabel)}</dt>
       <dd><code>${esc(snap.configPath)}</code>${snap.configExists ? '' : `<span class="faint">${esc(d.configNotWrittenYet)}</span>`}</dd>
       <dt>${esc(d.activeFlagsLabel)}</dt>
@@ -1505,7 +1622,7 @@ function settingsPage(snap: DashboardSnapshot, alerts: string, d: Dict): string 
           ? settingsIntegrationTab(snap, d)
           : settingsAppearanceTab(snap, d)
 
-  return `${top}${alerts}${nav}${body}`
+  return `${top}${alerts}${updateBanner(snap, d)}${nav}${body}`
 }
 
 // ───────────────────────── 整体视图 ─────────────────────────
@@ -1552,7 +1669,7 @@ function view(): string {
       ? `<div class="row wrap" data-key="no-pools"><small class="xs">${esc(d.allPoolsHidden)}</small>${button(d.openPoolsSettings, 'open-pools-sec', { cls: 'link' })}</div>`
       : ''
 
-  return `${top}${alerts}${mainCard(snap, d)}${ui.reordering ? '' : overview(snap, order, d)}${groupsSection(snap, d)}${hint}${pools}${empty}${botsSection(snap, d)}`
+  return `${top}${alerts}${updateBanner(snap, d)}${mainCard(snap, d)}${onboardingCard(snap, d)}${ui.reordering ? '' : overview(snap, order, d)}${groupsSection(snap, d)}${hint}${pools}${empty}${botsSection(snap, d)}`
 }
 
 // ───────────────────────── 增量更新 DOM ─────────────────────────
@@ -1629,6 +1746,15 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
   refresh: () => void loadState(true),
   'dismiss-notice': () => setNotice(null),
   'dismiss-error': () => (ui.error = null),
+  'ack-update': () => void call(() => orca.plugin.request('update.ack'), null),
+  'sync-all-integration': () =>
+    void call(() => orca.plugin.request('integration.syncAll', { includeUnwiredBots: false }), dict().syncedAllNotice),
+  'dismiss-onboarding': () => updatePrefs({ onboardingDismissed: true }),
+  'reopen-onboarding': () => {
+    updatePrefs({ onboardingDismissed: false })
+    ui.page = 'dashboard'
+    window.scrollTo({ top: 0 })
+  },
   'jump-pool': (el) => {
     const id = poolOf(el)
     const card = document.getElementById(`pool-card-${id}`)

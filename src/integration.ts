@@ -24,6 +24,17 @@ const CLI_MANAGED_MARKER = '# orca-worker-model:managed'
 const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
 const PLUGIN_ROOT = dirname(MODULE_DIR)
 
+/** 读取当前插件清单中的语义化版本号。 */
+export function getPluginVersion(): string {
+  try {
+    const raw = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'orca-plugin.json'), 'utf8')) as { version?: unknown }
+    if (typeof raw.version === 'string' && raw.version.trim()) return raw.version.trim()
+  } catch {
+    // ignore
+  }
+  return '0.0.0'
+}
+
 export function getManagedMcpPath(): string {
   return join(getOrcaHome(), 'worker-model', 'mcp.mjs')
 }
@@ -41,21 +52,22 @@ function writeAtomic(filePath: string, content: string, mode?: number): void {
 }
 
 /** 将插件内置的 mcp.mjs 同步到 ~/.orca/worker-model/mcp.mjs，供 MCP Server 与托管 CLI 共享。 */
-export function syncMcpRuntime(): { path: string; synced: boolean; error: string | null } {
+export function syncMcpRuntime(): { path: string; synced: boolean; updated: boolean; error: string | null } {
   const dest = getManagedMcpPath()
   const src = getSourceMcpPath()
   if (!existsSync(src)) {
-    return { path: dest, synced: false, error: `未找到内置 MCP 脚本：${src}` }
+    return { path: dest, synced: false, updated: false, error: `未找到内置 MCP 脚本：${src}` }
   }
   try {
     const next = readFileSync(src, 'utf8')
     const current = existsSync(dest) ? readFileSync(dest, 'utf8') : null
-    if (current !== next) {
+    const updated = current !== next
+    if (updated) {
       writeAtomic(dest, next, 0o644)
     }
-    return { path: dest, synced: true, error: null }
+    return { path: dest, synced: true, updated, error: null }
   } catch (err) {
-    return { path: dest, synced: false, error: err instanceof Error ? err.message : String(err) }
+    return { path: dest, synced: false, updated: false, error: err instanceof Error ? err.message : String(err) }
   }
 }
 

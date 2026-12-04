@@ -15,6 +15,7 @@ import {
 import { discoverAgentsAndModels, discoverBots, openPluginPanel, type RawDiscoveredBot } from './discovery.ts'
 import {
   buildBotSoulBlock,
+  getPluginVersion,
   inspectBotSoulFile,
   inspectIntegrationStatus,
   installManagedCli,
@@ -53,6 +54,7 @@ const SEEN_MODELS_KEY = 'seenModels'
 const QUOTA_INTERVAL_KEY = 'quota.intervalMinutes'
 const LOCALE_PREF_KEY = 'panel.localePref'
 const DETECTED_LOCALE_KEY = 'panel.detectedLocale'
+const LAST_SEEN_VERSION_KEY = 'plugin.lastSeenVersion'
 const NEW_MODEL_WINDOW_MS = 7 * 86_400_000
 
 type DiscoveryResult = { bots: RawDiscoveredBot[]; agents: DiscoveredAgent[]; warnings: string[] }
@@ -68,6 +70,10 @@ let quotaInFlight: Promise<void> | null = null
 let quotaTimer: ReturnType<typeof setInterval> | null = null
 let localePref: LocalePref = 'auto'
 let detectedLocale: Locale = detectSystemLocale()
+let pluginVersion = getPluginVersion()
+let updatedFromVersion: string | null = null
+let mcpRuntimeUpdated = false
+let initStoragePromise: Promise<void> | null = null
 
 function detectSystemLocale(): Locale {
   const env = (process.env.LC_ALL || process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale || '').toLowerCase()
@@ -129,6 +135,7 @@ function latestQuotaUpdatedAt(quota: QuotaState): number | null {
 }
 
 async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Promise<DashboardSnapshot> {
+  if (initStoragePromise) await initStoragePromise
   const configPath = getConfigPath()
   const configExists = existsSync(configPath)
   const today = todayIso()
@@ -155,6 +162,9 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
   })
 
   return {
+    pluginVersion,
+    updatedFromVersion,
+    mcpRuntimeUpdated,
     configPath,
     configExists,
     today,
@@ -205,6 +215,22 @@ async function loadLocale(orca: OrcaWorkerApi): Promise<void> {
   const det = await orca.storage.get(DETECTED_LOCALE_KEY)
   localePref = parseLocalePref(pref)
   if (det === 'zh' || det === 'en') detectedLocale = det
+}
+
+async function loadVersionState(orca: OrcaWorkerApi): Promise<void> {
+  const stored = await orca.storage.get(LAST_SEEN_VERSION_KEY)
+  const prev = typeof stored === 'string' && stored.trim() ? stored.trim() : null
+  if (!prev) {
+    updatedFromVersion = null
+    await orca.storage.set(LAST_SEEN_VERSION_KEY, pluginVersion)
+    return
+  }
+  if (prev !== pluginVersion) {
+    updatedFromVersion = prev
+    orca.log(`检测到插件已从 v${prev} 更新至 v${pluginVersion}${mcpRuntimeUpdated ? '（内置 MCP 运行时已自动同步）' : ''}`)
+  } else {
+    updatedFromVersion = null
+  }
 }
 
 /** 按当前频率重建额度定时器；0 表示只允许手动刷新。 */
@@ -350,10 +376,16 @@ export default function activate(orca: OrcaWorkerApi): void {
   quotaState = { refreshing: false, providers: pendingProviders(false) }
   localePref = 'auto'
   detectedLocale = detectSystemLocale()
+  pluginVersion = getPluginVersion()
+  updatedFromVersion = null
+  mcpRuntimeUpdated = false
 
   const synced = syncMcpRuntime()
+  mcpRuntimeUpdated = synced.updated
   if (!synced.synced) {
     orca.log(`同步内置 MCP 运行时脚本失败: ${synced.error ?? '未知原因'}`)
+  } else if (synced.updated) {
+    orca.log(`已自动同步内置 MCP 运行时脚本至 ${synced.path}`)
   }
 
   orca.commands.register(OPEN_COMMAND_ID, async (_args, { signal }) => {
@@ -469,6 +501,48 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  orca.panels.handle('integration.syncAll', async (input) => {
+    if (initStoragePromise) await initStoragePromise
+    const loc = activeLocale()
+    const syncedNow = syncMcpRuntime()
+    if (syncedNow.updated) mcpRuntimeUpdated = true
+
+    const status = inspectIntegrationStatus(loc)
+    let syncedSkills = 0
+    for (const s of status.skills) {
+      if (s.state === 'outdated') {
+        installSkill(s.id, loc)
+        syncedSkills += 1
+      }
+    }
+
+    const { bots } = await ensureDiscovery(orca, true)
+    const includeUnwired = input?.includeUnwiredBots === true
+    let syncedBots = 0
+    for (const b of bots) {
+      if (!b.online || !b.hasSoulFile) continue
+      const needSync = b.soulStatus === 'outdated' || b.soulStatus === 'legacy' || (includeUnwired && b.soulStatus === 'none')
+      if (needSync) {
+        wireBotSoulFile(b.key, loc)
+        syncedBots += 1
+      }
+    }
+
+    if (updatedFromVersion !== null) {
+      await orca.storage.set(LAST_SEEN_VERSION_KEY, pluginVersion)
+      updatedFromVersion = null
+    }
+    orca.log(`已一键同步全部托管组件：Skill ${syncedSkills} 个，Bot SOUL.md ${syncedBots} 个`)
+    return publish(orca, true)
+  })
+
+  orca.panels.handle('update.ack', async () => {
+    if (initStoragePromise) await initStoragePromise
+    await orca.storage.set(LAST_SEEN_VERSION_KEY, pluginVersion)
+    updatedFromVersion = null
+    return publish(orca)
+  })
+
   orca.panels.handle('config.apply', async (action) => {
     if (action.type === 'wireBotSoul') {
       wireBotSoulFile(action.botKey, activeLocale())
@@ -498,7 +572,14 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   startConfigWatcher(orca)
 
-  void Promise.all([loadRelayView(orca), loadQuotaInterval(orca), loadLocale(orca)])
+  initStoragePromise = Promise.all([
+    loadRelayView(orca),
+    loadQuotaInterval(orca),
+    loadLocale(orca),
+    loadVersionState(orca)
+  ]).then(() => undefined)
+
+  void initStoragePromise
     .then(() => {
       quotaState = { refreshing: false, providers: pendingProviders(Boolean(relayView.url && relayView.hasKey)) }
       if (process.env.ORCA_WORKER_MODEL_OFFLINE === '1') return publish(orca).then(() => undefined)
@@ -522,5 +603,8 @@ export function deactivate(): void {
     watcher = null
   }
   discovery = null
+  initStoragePromise = null
+  updatedFromVersion = null
+  mcpRuntimeUpdated = false
   quotaState = { refreshing: false, providers: pendingProviders(false) }
 }

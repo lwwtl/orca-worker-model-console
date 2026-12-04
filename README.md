@@ -56,6 +56,7 @@ When running multiple Orca Bots that dispatch sub-workers (`orca orchestration w
   - **Bot `SOUL.md` Managed Rules**: Versioned HTML marker blocks with live preview, one-click batch upgrade/wire for all online Bots, and clean removal without touching existing rules.
   - **Managed Agent Skill**: One-click install, update, or remove `SKILL.md` in `~/.agents/skills/worker-model` and `~/.claude/skills/worker-model`.
   - **Optional CLI Wrapper**: Install `~/.local/bin/worker-model` sharing the exact same Node runtime script as the MCP server for `$(worker-model flags --bot <key>)` workflows.
+- **Quick-Start Onboarding &amp; Hot-Reload Update Notice**: First-time users get a compact 3-step Quick Start card (MCP readiness → one-click Bot `SOUL.md` wiring → initial model &amp; Skill setup) that auto-hides once complete; plugin upgrades display an update banner summarizing auto-synced MCP status and offering one-click sync for outdated Skills or Bot rules.
 - **Bilingual &amp; Adaptive Skins**: Follow-system / English / 简体中文 UI (synced with the status bar) and 3 low-saturation skins (**Sage**, **Warm**, **Mist**) adapting to Orca's light/dark theme.
 
 ---

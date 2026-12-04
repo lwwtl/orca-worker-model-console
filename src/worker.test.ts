@@ -479,4 +479,54 @@ test('pool model pinning and custom model groups persistence & ordering', () => 
 
   prefs = deleteModelGroup(prefs, g2.group.id)
   assert.equal(prefs.groups.length, 1)
+
+  // onboardingDismissed persists across parsePrefs round-trip
+  const dismissed = parsePrefs({ ...prefs, onboardingDismissed: true })
+  assert.equal(dismissed.onboardingDismissed, true)
+})
+
+test('version upgrade detection, update.ack, and integration.syncAll across Skills and Bots', async () => {
+  await withIsolatedEnv(async ({ home, orcaHome }) => {
+    const botDir = join(orcaHome, 'bots', 'architect')
+    mkdirSync(botDir, { recursive: true })
+    writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'uuid-arch', name: 'Architect', agent: 'claude' }))
+    writeFileSync(
+      join(botDir, 'SOUL.md'),
+      '# Architect\n\n<!-- orca-worker-model:start v1 en -->\nold rule\n<!-- orca-worker-model:end -->\n'
+    )
+
+    const skillDir = join(home, '.agents', 'skills', 'worker-model')
+    mkdirSync(skillDir, { recursive: true })
+    writeFileSync(join(skillDir, 'SKILL.md'), '<!-- orca-worker-model-skill:v1:en -->\n# Old Skill\n')
+
+    const host = mockHost({ storage: { 'plugin.lastSeenVersion': '1.0.0' } })
+    const worker1 = await mountWorker(main, { host })
+
+    // First snapshot after upgrade from 1.0.0 detects version change and outdated managed assets
+    const snap = await worker1.request('state.get')
+    assert.equal(snap.pluginVersion, '1.1.0')
+    assert.equal(snap.updatedFromVersion, '1.0.0')
+    assert.equal(snap.mcpRuntimeUpdated, true)
+    assert.equal(snap.integration.skills.find((s) => s.id === 'agents')?.state, 'outdated')
+    assert.equal(snap.bots[0].soulStatus, 'outdated')
+
+    // One-click integration.syncAll upgrades outdated Skill + Bot SOUL.md and acknowledges version
+    const afterSync = await worker1.request('integration.syncAll', { includeUnwiredBots: false })
+    assert.equal(afterSync.updatedFromVersion, null)
+    assert.equal(afterSync.integration.skills.find((s) => s.id === 'agents')?.state, 'current')
+    assert.equal(afterSync.bots[0].soulStatus, 'managed')
+    assert.equal(host.data().storage['plugin.lastSeenVersion'], '1.1.0')
+    await worker1.deactivate()
+
+    // Pure update.ack flow clears updatedFromVersion without mutating files
+    const host2 = mockHost({ storage: { 'plugin.lastSeenVersion': '0.9.0' } })
+    const worker2 = await mountWorker(main, { host: host2 })
+    const snap2 = await worker2.request('state.get')
+    assert.equal(snap2.updatedFromVersion, '0.9.0')
+    const afterAck = await worker2.request('update.ack')
+    assert.equal(afterAck.updatedFromVersion, null)
+    assert.equal(host2.data().storage['plugin.lastSeenVersion'], '1.1.0')
+
+    await worker2.deactivate()
+  })
 })

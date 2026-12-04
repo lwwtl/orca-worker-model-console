@@ -56,6 +56,7 @@
   - **Bot `SOUL.md` 托管规则**：写入带版本标记的注释区块，支持预览、一键批量升级/接入全部在线 Bot 与无损移除；
   - **Agent Skill 托管安装**：一键同步或卸载内置 `SKILL.md` 至 `~/.agents/skills/worker-model` 或 `~/.claude/skills/worker-model`；
   - **可选 CLI 兼容包装器**：一键安装 `~/.local/bin/worker-model`，与 MCP 共用同一份运行时脚本，兼容 `$(worker-model flags --bot <key>)` 工作流。
+- **新用户快速开始引导与版本热更新提示**：首次使用在首页展示 3 步「快速开始」引导卡（MCP 就绪确认 → 一键接入 Bot `SOUL.md` → 选模型与可选安装 Skill），全部完成后自动隐藏；插件升级/热更新时自动弹出版本更新横幅，提示内置 MCP 自动同步结果，并支持一键同步待更新的 Skill 与 Bot 托管规则。
 - **中英双语与三套低饱和皮肤**：支持 `跟随系统 / 简体中文 / English`（面板与状态栏联动），内置 **灰绿（Sage）/ 暖灰（Warm）/ 雾灰（Mist）** 三套皮肤，明暗自动跟随 Orca 主题。
 
 ---

@@ -26,6 +26,8 @@ export type PanelPrefs = {
   poolOrder: QuotaPoolId[]
   showOffline: boolean
   showAllBots: boolean
+  /** 用户是否已手动关闭首页新用户接入引导卡片。 */
+  onboardingDismissed: boolean
   /** 每个额度池用户手动置顶的模型 ID 列表（按置顶顺序排列）。 */
   pinnedModels: Partial<Record<QuotaPoolId, string[]>>
   /** 用户自定义的模型场景分组（可跨额度池组合模型与常用档位）。 */
@@ -38,6 +40,7 @@ export const DEFAULT_PREFS: PanelPrefs = {
   poolOrder: [...DEFAULT_POOL_ORDER],
   showOffline: false,
   showAllBots: false,
+  onboardingDismissed: false,
   pinnedModels: {},
   groups: []
 }
@@ -112,6 +115,7 @@ export function parsePrefs(raw: unknown, base: PanelPrefs = DEFAULT_PREFS): Pane
     poolOrder: Array.isArray(r.poolOrder) ? r.poolOrder.filter(isPoolId) : [...base.poolOrder],
     showOffline: typeof r.showOffline === 'boolean' ? r.showOffline : base.showOffline,
     showAllBots: typeof r.showAllBots === 'boolean' ? r.showAllBots : base.showAllBots,
+    onboardingDismissed: typeof r.onboardingDismissed === 'boolean' ? r.onboardingDismissed : base.onboardingDismissed,
     pinnedModels: r.pinnedModels !== undefined ? parsePinnedModels(r.pinnedModels) : structuredClone(base.pinnedModels),
     groups: r.groups !== undefined ? parseGroups(r.groups) : structuredClone(base.groups)
   }

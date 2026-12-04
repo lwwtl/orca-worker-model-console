@@ -30,6 +30,67 @@ export function createDict(locale: Locale) {
     preview: zh ? '预览' : 'Preview',
     loadingAria: zh ? '正在发现本机 Bots、Agents 与模型目录' : 'Discovering local Bots, Agents, and model catalogs',
 
+    // Update & hot-reload banner
+    updatedTitle: (ver: string) => (zh ? `已更新至 v${ver}` : `Updated to v${ver}`),
+    updatedAutoMcp: (updated: boolean) =>
+      updated
+        ? zh
+          ? '内置 MCP 运行时（及托管 CLI）已自动热更新同步。'
+          : 'Built-in MCP runtime (and managed CLI) auto-synced.'
+        : zh
+          ? '内置 MCP 运行时已就绪并保持最新。'
+          : 'Built-in MCP runtime is synced and up to date.',
+    updatedPendingItems: (skills: number, bots: number) => {
+      const parts: string[] = []
+      if (skills > 0) parts.push(zh ? `${skills} 个已装 Skill` : `${skills} installed ${skills === 1 ? 'skill' : 'skills'}`)
+      if (bots > 0) parts.push(zh ? `${bots} 个 Bot SOUL.md` : `${bots} Bot SOUL.md`)
+      return zh
+        ? `检测到 ${parts.join('、')} 可同步至新版托管规则。`
+        : `${parts.join(' and ')} can be synced to the latest managed rules.`
+    },
+    updatedAllFresh: zh ? '所有已接入的托管组件均为最新。' : 'All wired managed components are already up to date.',
+    syncAllNow: zh ? '一键同步全部' : 'Sync all now',
+    gotIt: zh ? '知道了' : 'Got it',
+    syncedAllNotice: zh ? '已将所有待更新的托管组件同步至最新版' : 'Synced all pending managed components to latest',
+
+    // New-user onboarding card
+    guideTitle: zh ? '快速开始' : 'Quick Start',
+    guideProgress: (done: number, total: number) => `${done}/${total}`,
+    guideDismiss: zh ? '跳过引导' : 'Dismiss',
+    guideReopen: zh ? '重新显示首页快速开始引导' : 'Show Quick Start guide on dashboard',
+    guideStepMcpTitle: zh ? '1. 内置 MCP 服务已自动注册' : '1. Built-in MCP server ready',
+    guideStepMcpDesc: (ready: boolean) =>
+      ready
+        ? zh
+          ? '已在 Orca（Settings → MCP servers → From plugins）自动声明 worker-model，Agent 可直接解析当前模型。'
+          : 'Auto-declared under Orca Settings → MCP servers → From plugins as "worker-model".'
+        : zh
+          ? '内置 MCP 运行时脚本同步异常，请点右侧重试。'
+          : 'Built-in MCP runtime sync failed — click retry.',
+    guideStepSoulTitle: zh ? '2. 让在线 Bot 自动读取模型路由' : '2. Wire Bot SOUL.md routing',
+    guideStepSoulDone: (n: number) =>
+      zh ? `${n} 个在线 Bot 已接入最新托管规则，派发子 Worker 自动生效。` : `${n} online ${n === 1 ? 'bot is' : 'bots are'} wired with managed routing rules.`,
+    guideStepSoulPending: (n: number) =>
+      zh
+        ? `${n} 个在线 Bot 尚未接入/升级托管规则，一键写入 SOUL.md 后切换模型立即对 Bot 生效。`
+        : `${n} online ${n === 1 ? 'bot needs' : 'bots need'} managed SOUL.md rules so model switches apply automatically.`,
+    guideStepSoulNoBots: zh
+      ? '暂未发现本地 Bot，可直接先选全员模型；后续创建 Bot 后随时在此一键接入。'
+      : 'No local bots detected yet — you can pick a global model now and wire bots later.',
+    guideStepStartTitle: zh ? '3. 选择模型并可选安装 Agent Skill' : '3. Pick a model & optional Skill',
+    guideStepStartDone: zh
+      ? '配置文件 ~/.orca/worker-model.json 已就绪，可随时按额度池切换模型。'
+      : 'Config ~/.orca/worker-model.json is ready — switch models anytime from any quota pool.',
+    guideStepStartPending: (hasSkill: boolean) =>
+      hasSkill
+        ? zh
+          ? '点下方任意额度池里的模型并点「应用」，即可保存配置并实时同步状态栏。'
+          : 'Click any model chip below and press Apply to save your config and sync the status bar.'
+        : zh
+          ? '点下方任意额度池里的模型应用配置，或一键安装通用 Skill 让所有 Agent 学会自动查模型。'
+          : 'Apply any model below to initialize config, or install the shared Agent Skill in one click.',
+    guideInstallSkill: zh ? '安装 Skill' : 'Install Skill',
+
     // Top bar
     clearAllOverrides: zh ? '恢复全部默认' : 'Clear overrides',
     settingsTitle: zh ? '设置' : 'Settings',
@@ -419,6 +480,7 @@ export function createDict(locale: Locale) {
     // Settings: Environment
     secEnv: zh ? '环境与模型目录' : 'Environment & Catalog',
     secEnvDesc: (agents: number, models: number) => (zh ? `${agents} 个 Agent · ${models} 个模型` : `${agents} agents · ${models} models`),
+    pluginVersionLabel: zh ? '插件版本' : 'Plugin version',
     configFileLabel: zh ? '配置文件' : 'Config file',
     activeFlagsLabel: zh ? '当前参数' : 'Active flags',
     configNotWrittenYet: zh ? '（首次保存后生成）' : ' (created on first save)',

@@ -232,6 +232,9 @@ export const QUOTA_INTERVAL_OPTIONS = [5, 15, 30, 60, 0] as const
 export const DEFAULT_QUOTA_INTERVAL_MINUTES = 15
 
 export type DashboardSnapshot = {
+  pluginVersion: string
+  updatedFromVersion: string | null
+  mcpRuntimeUpdated: boolean
   configPath: string
   configExists: boolean
   today: string
@@ -285,6 +288,8 @@ declare module 'orca' {
     'integration.cli': { input: { action: 'install' | 'uninstall' }; output: DashboardSnapshot }
     'integration.skill': { input: { target: SkillTargetId; action: 'install' | 'uninstall' }; output: DashboardSnapshot }
     'integration.soulPreview': { input: { botKey: string }; output: { block: string; status: BotSoulStatus } }
+    'integration.syncAll': { input: { includeUnwiredBots?: boolean }; output: DashboardSnapshot }
+    'update.ack': { output: DashboardSnapshot }
   }
   interface PluginPanelEvents {
     'state.changed': DashboardSnapshot
