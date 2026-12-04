@@ -1,0 +1,526 @@
+import { existsSync, watch, type FSWatcher } from 'node:fs'
+import { basename, dirname } from 'node:path'
+import type { OrcaWorkerApi } from 'orca/worker'
+import {
+  applyConfigAction,
+  formatFlags,
+  getConfigPath,
+  isOverrideActive,
+  loadConfig,
+  resolveEffectiveForBot,
+  saveConfig,
+  shortModelLabel,
+  todayIso
+} from './config.ts'
+import { discoverAgentsAndModels, discoverBots, openPluginPanel, type RawDiscoveredBot } from './discovery.ts'
+import {
+  buildBotSoulBlock,
+  inspectBotSoulFile,
+  inspectIntegrationStatus,
+  installManagedCli,
+  installSkill,
+  syncMcpRuntime,
+  uninstallManagedCli,
+  uninstallSkill,
+  unwireBotSoulFile,
+  wireBotSoulFile
+} from './integration.ts'
+import {
+  DEFAULT_QUOTA_INTERVAL_MINUTES,
+  findQuotaPool,
+  formatMoney,
+  poolHeadline,
+  poolRemainingPercent,
+  QUOTA_INTERVAL_OPTIONS,
+  type DashboardSnapshot,
+  type DiscoveredAgent,
+  type DiscoveredBotView,
+  type Locale,
+  type LocalePref,
+  type QuotaProviderState,
+  type QuotaState,
+  type QuotaWindowKind,
+  type RelayConfigView
+} from './protocol.ts'
+import { fetchAntigravityQuota, fetchCodexQuota, fetchRelayQuota, pendingProviders } from './quota.ts'
+
+const STATUS_BAR_ID = 'active-model'
+const OPEN_COMMAND_ID = 'panel.open'
+
+const RELAY_URL_KEY = 'relay.url'
+const RELAY_SECRET_KEY = 'relay.key'
+const SEEN_MODELS_KEY = 'seenModels'
+const QUOTA_INTERVAL_KEY = 'quota.intervalMinutes'
+const LOCALE_PREF_KEY = 'panel.localePref'
+const DETECTED_LOCALE_KEY = 'panel.detectedLocale'
+const NEW_MODEL_WINDOW_MS = 7 * 86_400_000
+
+type DiscoveryResult = { bots: RawDiscoveredBot[]; agents: DiscoveredAgent[]; warnings: string[] }
+
+let discovery: Promise<DiscoveryResult> | null = null
+let watcher: FSWatcher | null = null
+let watchTimer: ReturnType<typeof setTimeout> | null = null
+
+let quotaIntervalMinutes: number = DEFAULT_QUOTA_INTERVAL_MINUTES
+let relayView: RelayConfigView = { url: null, hasKey: false }
+let quotaState: QuotaState = { refreshing: false, providers: pendingProviders(false) }
+let quotaInFlight: Promise<void> | null = null
+let quotaTimer: ReturnType<typeof setInterval> | null = null
+let localePref: LocalePref = 'auto'
+let detectedLocale: Locale = detectSystemLocale()
+
+function detectSystemLocale(): Locale {
+  const env = (process.env.LC_ALL || process.env.LANG || Intl.DateTimeFormat().resolvedOptions().locale || '').toLowerCase()
+  return env.startsWith('zh') ? 'zh' : 'en'
+}
+
+function activeLocale(): Locale {
+  return localePref === 'auto' ? detectedLocale : localePref
+}
+
+function parseLocalePref(raw: unknown): LocalePref {
+  return raw === 'zh' || raw === 'en' || raw === 'auto' ? raw : 'auto'
+}
+
+/**
+ * 记录每个模型首次被发现的时间，7 天内的标记为「新」。首次运行时已有的模型记为 0，不算新模型，
+ * 这样后续 Orca 探测到新版本模型时会自动标出。
+ */
+async function markNewModels(orca: OrcaWorkerApi, agents: DiscoveredAgent[]): Promise<DiscoveredAgent[]> {
+  const stored = await orca.storage.get(SEEN_MODELS_KEY)
+  const firstRun = !stored || typeof stored !== 'object' || Array.isArray(stored)
+  const seen: Record<string, number> = firstRun ? {} : { ...(stored as Record<string, number>) }
+  const now = Date.now()
+  let changed = firstRun
+  const marked = agents.map((agent) => ({
+    ...agent,
+    models: agent.models.map((model) => {
+      const id = `${agent.id}\u0000${model.id}`
+      if (!(id in seen)) {
+        seen[id] = firstRun ? 0 : now
+        changed = true
+      }
+      const at = seen[id]
+      return at > 0 && now - at < NEW_MODEL_WINDOW_MS ? { ...model, isNew: true } : model
+    })
+  }))
+  if (changed) await orca.storage.set(SEEN_MODELS_KEY, seen)
+  return marked
+}
+
+/** 缓存发现结果（含进行中的请求），并发调用只跑一次 `orca bot list` / `agent installed`。 */
+function ensureDiscovery(orca: OrcaWorkerApi, force: boolean): Promise<DiscoveryResult> {
+  if (!force && discovery) return discovery
+  const next = Promise.all([discoverBots(), discoverAgentsAndModels()]).then(async ([botRes, agentRes]) => ({
+    bots: botRes.bots,
+    agents: await markNewModels(orca, agentRes.agents),
+    warnings: [...botRes.warnings, ...agentRes.warnings]
+  }))
+  discovery = next
+  next.catch(() => {
+    if (discovery === next) discovery = null
+  })
+  return next
+}
+
+function latestQuotaUpdatedAt(quota: QuotaState): number | null {
+  const times = quota.providers.map((p) => p.updatedAt).filter((t): t is number => typeof t === 'number' && t > 0)
+  return times.length > 0 ? Math.max(...times) : null
+}
+
+async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Promise<DashboardSnapshot> {
+  const configPath = getConfigPath()
+  const configExists = existsSync(configPath)
+  const today = todayIso()
+  const locale = activeLocale()
+  const { bots: rawBots, agents, warnings } = await ensureDiscovery(orca, forceDiscovery)
+  const config = loadConfig(configPath, agents)
+
+  const globalOverrideActive = isOverrideActive(config.override, today)
+  const globalEffective = globalOverrideActive && config.override ? config.override : config.default
+  const globalSource = globalOverrideActive ? 'global.override' : 'global.default'
+
+  const botViews: DiscoveredBotView[] = rawBots.map((bot) => {
+    const resolved = resolveEffectiveForBot(config, bot.key, today)
+    const botCfg = config.bots[bot.key]
+    return {
+      ...bot,
+      effective: resolved.spec,
+      source: resolved.source,
+      flags: formatFlags(resolved.spec),
+      botDefault: botCfg?.default ?? null,
+      botOverride: botCfg?.override ?? null,
+      botOverrideActive: isOverrideActive(botCfg?.override, today)
+    }
+  })
+
+  return {
+    configPath,
+    configExists,
+    today,
+    refreshedAt: Date.now(),
+    locale,
+    localePref,
+    config,
+    globalEffective,
+    globalSource,
+    globalFlags: formatFlags(globalEffective),
+    globalOverrideActive,
+    fallbackFlags: formatFlags(config.fallback),
+    bots: botViews,
+    agents,
+    integration: inspectIntegrationStatus(locale),
+    discoveryWarnings: warnings,
+    quota: quotaState,
+    quotaUpdatedAt: latestQuotaUpdatedAt(quotaState),
+    relay: relayView,
+    quotaIntervalMinutes
+  }
+}
+
+async function publish(orca: OrcaWorkerApi, forceDiscovery = false): Promise<DashboardSnapshot> {
+  const snap = await buildSnapshot(orca, forceDiscovery)
+  await syncStatusBar(orca, snap)
+  orca.panels.post('state.changed', snap)
+  return snap
+}
+
+async function loadRelayView(orca: OrcaWorkerApi): Promise<void> {
+  const url = await orca.storage.get(RELAY_URL_KEY)
+  const key = await orca.secrets.get(RELAY_SECRET_KEY)
+  relayView = { url: typeof url === 'string' && url ? url : null, hasKey: Boolean(key) }
+}
+
+function isQuotaInterval(minutes: unknown): minutes is number {
+  return typeof minutes === 'number' && (QUOTA_INTERVAL_OPTIONS as readonly number[]).includes(minutes)
+}
+
+async function loadQuotaInterval(orca: OrcaWorkerApi): Promise<void> {
+  const stored = await orca.storage.get(QUOTA_INTERVAL_KEY)
+  quotaIntervalMinutes = isQuotaInterval(stored) ? stored : DEFAULT_QUOTA_INTERVAL_MINUTES
+}
+
+async function loadLocale(orca: OrcaWorkerApi): Promise<void> {
+  const pref = await orca.storage.get(LOCALE_PREF_KEY)
+  const det = await orca.storage.get(DETECTED_LOCALE_KEY)
+  localePref = parseLocalePref(pref)
+  if (det === 'zh' || det === 'en') detectedLocale = det
+}
+
+/** 按当前频率重建额度定时器；0 表示只允许手动刷新。 */
+function scheduleQuotaTimer(orca: OrcaWorkerApi): void {
+  if (quotaTimer) {
+    clearInterval(quotaTimer)
+    quotaTimer = null
+  }
+  if (quotaIntervalMinutes > 0) {
+    quotaTimer = setInterval(() => void refreshQuota(orca), quotaIntervalMinutes * 60_000)
+  }
+}
+
+async function fetchRelay(orca: OrcaWorkerApi): Promise<QuotaProviderState> {
+  const key = await orca.secrets.get(RELAY_SECRET_KEY)
+  if (!relayView.url || !key) return pendingProviders(false).find((p) => p.id === 'relay')!
+  return fetchRelayQuota(relayView.url, key)
+}
+
+/** 并行拉取 Antigravity、Codex 与中转站额度；进行中的刷新会被复用，不重复起进程。 */
+function refreshQuota(orca: OrcaWorkerApi): Promise<void> {
+  if (quotaInFlight) return quotaInFlight
+  quotaState = { ...quotaState, refreshing: true }
+  void publish(orca).catch((err) => orca.log(`额度刷新状态推送失败: ${String(err)}`))
+  quotaInFlight = Promise.all([fetchAntigravityQuota(), fetchCodexQuota(), fetchRelay(orca)])
+    .then(async (providers) => {
+      for (const p of providers) {
+        if (p.status === 'error') orca.log(`${p.name} 额度获取失败: ${p.error ?? '未知错误'}`)
+      }
+      quotaState = { refreshing: false, providers }
+      await publish(orca)
+    })
+    .finally(() => {
+      quotaInFlight = null
+      if (quotaState.refreshing) quotaState = { ...quotaState, refreshing: false }
+    })
+  return quotaInFlight
+}
+
+const WINDOW_SHORT: Record<Locale, Record<QuotaWindowKind, string>> = {
+  zh: { '5h': '5h', daily: '日', weekly: '周', monthly: '月' },
+  en: { '5h': '5h', daily: '1d', weekly: '7d', monthly: '30d' }
+}
+
+function shortDateMd(iso: string): string {
+  return iso.length >= 10 ? iso.slice(5) : iso
+}
+
+async function syncStatusBar(orca: OrcaWorkerApi, snap: DashboardSnapshot): Promise<void> {
+  const zh = snap.locale === 'zh'
+  const activeBotOverrides = snap.bots.filter((b) => b.botOverrideActive).length
+  const modelShort = shortModelLabel(snap.globalEffective)
+
+  const pool = findQuotaPool(snap.quota, snap.globalEffective)
+  const headline = pool ? poolHeadline(pool) : null
+  const pct = pool ? poolRemainingPercent(pool) : null
+  const quotaSuffix = headline ? (zh ? ` · 剩 ${headline}` : ` · ${headline}`) : ''
+
+  let text = `Worker: ${modelShort}${quotaSuffix}`
+  let tone: 'neutral' | 'accent' | 'warning' | 'danger' = 'neutral'
+  const lines = [zh ? `全员生效: ${snap.globalFlags}` : `Active: ${snap.globalFlags}`]
+
+  if (snap.globalOverrideActive) {
+    const exp = snap.globalEffective.expires
+    if (exp === snap.today) {
+      text = zh ? `今日临切: ${modelShort}${quotaSuffix}` : `Today: ${modelShort}${quotaSuffix}`
+    } else if (exp) {
+      text = zh ? `临切至 ${shortDateMd(exp)}: ${modelShort}${quotaSuffix}` : `Until ${shortDateMd(exp)}: ${modelShort}${quotaSuffix}`
+    } else {
+      text = zh ? `覆盖中: ${modelShort}${quotaSuffix}` : `Pinned: ${modelShort}${quotaSuffix}`
+    }
+    tone = 'warning'
+    if (snap.globalEffective.note) {
+      lines.push(zh ? `备注: ${snap.globalEffective.note}` : `Note: ${snap.globalEffective.note}`)
+    }
+  } else if (activeBotOverrides > 0) {
+    text = zh
+      ? `Worker: ${modelShort}${quotaSuffix} (+${activeBotOverrides} Bot 独立)`
+      : `Worker: ${modelShort}${quotaSuffix} (+${activeBotOverrides} bot)`
+    tone = 'accent'
+  }
+  if (activeBotOverrides > 0) {
+    lines.push(zh ? `单 Bot 覆盖中: ${activeBotOverrides} 个` : `Bot overrides active: ${activeBotOverrides}`)
+  }
+  if (pct !== null && pct < 10) tone = 'danger'
+  else if (pct !== null && pct < 20 && tone === 'neutral') tone = 'warning'
+
+  for (const provider of snap.quota.providers) {
+    for (const p of provider.pools) {
+      const parts = p.windows.map((w) => `${WINDOW_SHORT[snap.locale][w.kind]} ${Math.round(w.remainingPercent)}%`)
+      if (p.money) parts.unshift(formatMoney(p.money.remaining, p.money.unit))
+      const name =
+        provider.id === 'relay'
+          ? zh
+            ? '中转站'
+            : 'Relay'
+          : provider.name === p.title
+            ? p.title
+            : `${provider.name} ${p.title}`
+      lines.push(zh ? `${name} 剩余 ${parts.join(' / ') || '—'}` : `${name}: ${parts.join(' / ') || '—'} left`)
+    }
+  }
+
+  try {
+    await orca.host.call('statusBar.update', {
+      id: STATUS_BAR_ID,
+      text,
+      icon: snap.globalOverrideActive ? 'zap' : 'bot',
+      tone,
+      tooltip: lines.join('\n')
+    })
+  } catch (err) {
+    orca.log(`状态栏更新失败: ${String(err)}`)
+  }
+}
+
+function startConfigWatcher(orca: OrcaWorkerApi): void {
+  const configPath = getConfigPath()
+  const dir = dirname(configPath)
+  const targetName = basename(configPath)
+  if (!existsSync(dir)) return
+  try {
+    watcher = watch(dir, (_event, filename) => {
+      if (filename && filename !== targetName) return
+      if (watchTimer) clearTimeout(watchTimer)
+      watchTimer = setTimeout(() => {
+        void publish(orca).catch((err) => orca.log(`配置文件变更刷新失败: ${String(err)}`))
+      }, 150)
+    })
+  } catch (err) {
+    orca.log(`无法监听配置文件变更: ${String(err)}`)
+  }
+}
+
+function invalidParams(message: string): Error {
+  return Object.assign(new Error(message), { code: 'invalid_params' })
+}
+
+export default function activate(orca: OrcaWorkerApi): void {
+  discovery = null
+  quotaIntervalMinutes = DEFAULT_QUOTA_INTERVAL_MINUTES
+  relayView = { url: null, hasKey: false }
+  quotaState = { refreshing: false, providers: pendingProviders(false) }
+  localePref = 'auto'
+  detectedLocale = detectSystemLocale()
+
+  const synced = syncMcpRuntime()
+  if (!synced.synced) {
+    orca.log(`同步内置 MCP 运行时脚本失败: ${synced.error ?? '未知原因'}`)
+  }
+
+  orca.commands.register(OPEN_COMMAND_ID, async (_args, { signal }) => {
+    await openPluginPanel(signal)
+  })
+
+  orca.panels.handle('state.get', async () => {
+    const snap = await buildSnapshot(orca, false)
+    await syncStatusBar(orca, snap)
+    return snap
+  })
+
+  orca.panels.handle('state.refresh', async () => {
+    syncMcpRuntime()
+    void refreshQuota(orca)
+    return publish(orca, true)
+  })
+
+  orca.panels.handle('quota.refresh', async () => {
+    void refreshQuota(orca)
+    return buildSnapshot(orca, false)
+  })
+
+  orca.panels.handle('quota.configure', async (input) => {
+    if (!isQuotaInterval(input.intervalMinutes)) throw invalidParams('额度刷新间隔不在可选范围内')
+    await orca.storage.set(QUOTA_INTERVAL_KEY, input.intervalMinutes)
+    quotaIntervalMinutes = input.intervalMinutes
+    scheduleQuotaTimer(orca)
+    orca.log(`额度刷新频率已改为${input.intervalMinutes === 0 ? '仅手动' : `每 ${input.intervalMinutes} 分钟`}`)
+    return publish(orca)
+  })
+
+  orca.panels.handle('locale.configure', async (input) => {
+    const pref = parseLocalePref(input.pref)
+    localePref = pref
+    await orca.storage.set(LOCALE_PREF_KEY, pref)
+    if (input.detected === 'zh' || input.detected === 'en') {
+      detectedLocale = input.detected
+      await orca.storage.set(DETECTED_LOCALE_KEY, input.detected)
+    }
+    return publish(orca)
+  })
+
+  orca.panels.handle('relay.configure', async (input) => {
+    const zh = activeLocale() === 'zh'
+    let url: URL
+    try {
+      url = new URL(input.url.trim())
+    } catch {
+      throw invalidParams(zh ? '中转站地址不是有效的 URL' : 'Relay URL is invalid')
+    }
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      throw invalidParams(zh ? '中转站地址需以 http:// 或 https:// 开头' : 'Relay URL must start with http:// or https://')
+    }
+    await orca.storage.set(RELAY_URL_KEY, url.origin)
+    const key = input.key?.trim()
+    if (key) await orca.secrets.set(RELAY_SECRET_KEY, key)
+    await loadRelayView(orca)
+    if (!relayView.hasKey) throw invalidParams(zh ? '请填写中转站查询密钥' : 'Please enter the relay API key')
+    void refreshQuota(orca)
+    return publish(orca)
+  })
+
+  orca.panels.handle('relay.clear', async () => {
+    await orca.storage.delete(RELAY_URL_KEY)
+    await orca.secrets.delete(RELAY_SECRET_KEY)
+    relayView = { url: null, hasKey: false }
+    quotaState = {
+      ...quotaState,
+      providers: quotaState.providers.map((p) =>
+        p.id === 'relay' ? pendingProviders(false).find((x) => x.id === 'relay')! : p
+      )
+    }
+    orca.log('已清除中转站地址与查询密钥')
+    return publish(orca)
+  })
+
+  orca.panels.handle('integration.cli', async (input) => {
+    if (input.action === 'install') {
+      installManagedCli()
+      orca.log('已安装插件托管版 worker-model CLI')
+    } else if (input.action === 'uninstall') {
+      uninstallManagedCli()
+      orca.log('已卸载插件托管版 worker-model CLI')
+    } else {
+      throw invalidParams('无效的 CLI 操作类型')
+    }
+    return publish(orca)
+  })
+
+  orca.panels.handle('integration.skill', async (input) => {
+    if (input.target !== 'agents' && input.target !== 'claude') {
+      throw invalidParams('无效的 Skill 目标目录')
+    }
+    if (input.action === 'install') {
+      installSkill(input.target, activeLocale())
+      orca.log(`已安装/同步 worker-model Skill 至 ${input.target}`)
+    } else if (input.action === 'uninstall') {
+      uninstallSkill(input.target)
+      orca.log(`已移除 ${input.target} 下的托管 Skill`)
+    } else {
+      throw invalidParams('无效的 Skill 操作类型')
+    }
+    return publish(orca)
+  })
+
+  orca.panels.handle('integration.soulPreview', async (input) => {
+    const botKey = input.botKey?.trim()
+    if (!botKey) throw invalidParams('缺少 Bot 标识')
+    return {
+      block: buildBotSoulBlock(botKey, activeLocale()),
+      status: inspectBotSoulFile(botKey)
+    }
+  })
+
+  orca.panels.handle('config.apply', async (action) => {
+    if (action.type === 'wireBotSoul') {
+      wireBotSoulFile(action.botKey, activeLocale())
+      return publish(orca, true)
+    }
+    if (action.type === 'wireAllBotSouls') {
+      const keys = [...new Set(action.botKeys.map((k) => k.trim()).filter(Boolean))]
+      if (keys.length === 0) return publish(orca, false)
+      const loc = activeLocale()
+      for (const key of keys) {
+        wireBotSoulFile(key, loc)
+      }
+      orca.log(`已批量同步 ${keys.length} 个 Bot 的 SOUL.md 托管规则`)
+      return publish(orca, true)
+    }
+    if (action.type === 'unwireBotSoul') {
+      unwireBotSoulFile(action.botKey, activeLocale())
+      return publish(orca, true)
+    }
+    const configPath = getConfigPath()
+    const { agents } = await ensureDiscovery(orca, false)
+    const current = loadConfig(configPath, agents)
+    const next = applyConfigAction(current, action, todayIso())
+    saveConfig(next, configPath)
+    return publish(orca)
+  })
+
+  startConfigWatcher(orca)
+
+  void Promise.all([loadRelayView(orca), loadQuotaInterval(orca), loadLocale(orca)])
+    .then(() => {
+      quotaState = { refreshing: false, providers: pendingProviders(Boolean(relayView.url && relayView.hasKey)) }
+      if (process.env.ORCA_WORKER_MODEL_OFFLINE === '1') return publish(orca).then(() => undefined)
+      scheduleQuotaTimer(orca)
+      return refreshQuota(orca)
+    })
+    .catch((err) => orca.log(`初始化失败: ${String(err)}`))
+}
+
+export function deactivate(): void {
+  if (quotaTimer) {
+    clearInterval(quotaTimer)
+    quotaTimer = null
+  }
+  if (watchTimer) {
+    clearTimeout(watchTimer)
+    watchTimer = null
+  }
+  if (watcher) {
+    watcher.close()
+    watcher = null
+  }
+  discovery = null
+  quotaState = { refreshing: false, providers: pendingProviders(false) }
+}

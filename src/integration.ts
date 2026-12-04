@@ -1,0 +1,305 @@
+// Bot、MCP 运行时、内嵌 CLI 与 Skill 托管接入：统一维护版本标记，支持安装、同步升级与干净卸载。
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { getLocalCliPath, getOrcaHome } from './config.ts'
+import type {
+  BotSoulStatus,
+  CliIntegrationStatus,
+  IntegrationStatus,
+  Locale,
+  SkillTargetId,
+  SkillTargetStatus
+} from './protocol.ts'
+
+export const MANAGED_VERSION = 2
+
+const SOUL_START_RE = /<!--\s*orca-worker-model:start(?:\s+v(\d+))?(?:\s+(zh|en))?\s*-->/
+const SOUL_BLOCK_RE = /\n?<!--\s*orca-worker-model:start(?:\s+v\d+)?(?:\s+(?:zh|en))?\s*-->[\s\S]*?<!--\s*orca-worker-model:end\s*-->\n?/
+const LEGACY_SOUL_LINE_RE = /^[^\n]*worker-model flags[^\n]*$/m
+const SKILL_MARKER_RE = /<!--\s*orca-worker-model-skill:v(\d+):(zh|en|bilingual)\s*-->/
+const CLI_MANAGED_MARKER = '# orca-worker-model:managed'
+
+const MODULE_DIR = dirname(fileURLToPath(import.meta.url))
+const PLUGIN_ROOT = dirname(MODULE_DIR)
+
+export function getManagedMcpPath(): string {
+  return join(getOrcaHome(), 'worker-model', 'mcp.mjs')
+}
+
+function getSourceMcpPath(): string {
+  return join(MODULE_DIR, 'mcp.mjs')
+}
+
+function writeAtomic(filePath: string, content: string, mode?: number): void {
+  mkdirSync(dirname(filePath), { recursive: true })
+  const tmpPath = `${filePath}.tmp.${process.pid}.${Date.now()}`
+  writeFileSync(tmpPath, content, 'utf8')
+  if (mode !== undefined) chmodSync(tmpPath, mode)
+  renameSync(tmpPath, filePath)
+}
+
+/** 将插件内置的 mcp.mjs 同步到 ~/.orca/worker-model/mcp.mjs，供 MCP Server 与托管 CLI 共享。 */
+export function syncMcpRuntime(): { path: string; synced: boolean; error: string | null } {
+  const dest = getManagedMcpPath()
+  const src = getSourceMcpPath()
+  if (!existsSync(src)) {
+    return { path: dest, synced: false, error: `未找到内置 MCP 脚本：${src}` }
+  }
+  try {
+    const next = readFileSync(src, 'utf8')
+    const current = existsSync(dest) ? readFileSync(dest, 'utf8') : null
+    if (current !== next) {
+      writeAtomic(dest, next, 0o644)
+    }
+    return { path: dest, synced: true, error: null }
+  } catch (err) {
+    return { path: dest, synced: false, error: err instanceof Error ? err.message : String(err) }
+  }
+}
+
+// ───────────────────────── CLI 托管 ─────────────────────────
+
+function buildManagedCliScript(): string {
+  return [
+    '#!/usr/bin/env sh',
+    `${CLI_MANAGED_MARKER} v${MANAGED_VERSION}`,
+    'ORCA_DIR="${ORCA_HOME:-$HOME/.orca}"',
+    'exec node "$ORCA_DIR/worker-model/mcp.mjs" "$@"',
+    ''
+  ].join('\n')
+}
+
+export function inspectCliStatus(): CliIntegrationStatus {
+  const path = getLocalCliPath()
+  if (!existsSync(path)) return { state: 'missing', path }
+  try {
+    const content = readFileSync(path, 'utf8')
+    if (content.includes(CLI_MANAGED_MARKER)) {
+      return { state: 'managed', path }
+    }
+    return { state: 'external', path }
+  } catch {
+    return { state: 'external', path }
+  }
+}
+
+export function installManagedCli(): CliIntegrationStatus {
+  const runtime = syncMcpRuntime()
+  if (!runtime.synced) throw new Error(runtime.error ?? 'MCP 运行时脚本同步失败。')
+  const path = getLocalCliPath()
+  writeAtomic(path, buildManagedCliScript(), 0o755)
+  return inspectCliStatus()
+}
+
+export function uninstallManagedCli(): CliIntegrationStatus {
+  const status = inspectCliStatus()
+  if (status.state !== 'managed') {
+    throw new Error('当前 CLI 并非插件托管版本，为避免误删已取消卸载。')
+  }
+  rmSync(status.path, { force: true })
+  return inspectCliStatus()
+}
+
+// ───────────────────────── Skill 托管 ─────────────────────────
+
+function skillTargetPath(target: SkillTargetId): string {
+  const home = process.env.ORCA_WORKER_MODEL_HOME?.trim() || homedir()
+  if (target === 'agents') return join(home, '.agents', 'skills', 'worker-model', 'SKILL.md')
+  return join(home, '.claude', 'skills', 'worker-model', 'SKILL.md')
+}
+
+export function buildSkillContent(locale: Locale): string {
+  if (locale === 'zh') {
+    return [
+      '---',
+      'name: worker-model',
+      'description: 通过 Worker 模型控制台 MCP 或 CLI 解析并切换 Orca Bot 子 Worker 模型。在派发子 worker（如 orca orchestration worker-start）前，或当 owner 要求查询、切换、重置模型时使用。',
+      '---',
+      '',
+      `<!-- orca-worker-model-skill:v${MANAGED_VERSION}:zh -->`,
+      '',
+      '# Worker 模型路由（Orca Bot 子 Worker）',
+      '',
+      '用于在派发子 Worker 前获取当前生效模型参数，并与 `~/.orca/worker-model.json` 及 Orca 控制台面板保持一致。',
+      '',
+      '## 核心规则',
+      '',
+      '1. **不手写 `--agent / --model / --effort`**：除非 owner 本轮对话显式指定模型，否则一律动态解析。',
+      '2. **派发前解析参数**：',
+      '   - **优先（MCP）**：调用 `worker-model` MCP 的 `resolve_worker_model` 工具（传入当前 Bot 标识 `bot`），使用返回的 `flags`（或 `agent / model / effort`）启动 `orca orchestration worker-start`。',
+      '   - **CLI 备选**：若当前会话未启用该 MCP，在命令中拼接 `$(worker-model flags --bot <botKey>)`。',
+      '3. **主引擎异常回退**：主引擎限流或不可用时，改调 `resolve_worker_model(bot, fallback: true)` 或 `$(worker-model flags --bot <botKey> --fallback)`。',
+      '4. **生效优先级**（高 → 低）：',
+      '   1. owner 本轮显式指定模型',
+      '   2. 单 Bot 覆盖（仅今日 / 指定日期 / 持续覆盖）',
+      '   3. 全局覆盖（仅今日 / 指定日期 / 持续覆盖）',
+      '   4. 单 Bot 专属默认',
+      '   5. 全局默认',
+      '',
+      '## 对话切换模型',
+      '',
+      '当 owner 要求切换、查看或恢复模型时，优先调用 `set_worker_model`、`clear_worker_model_override`、`get_worker_model_status`（面板与状态栏会自动同步）：',
+      '',
+      '- 仅今天有效：`scope: "today"`',
+      '- 临切到某天：`scope: "date"` + `expires: "YYYY-MM-DD"`',
+      '- 持续覆盖直到手动恢复：`scope: "locked"`',
+      '- 修改长期默认：`scope: "default"`',
+      ''
+    ].join('\n')
+  }
+
+  const repoSkill = join(PLUGIN_ROOT, 'skills', 'worker-model', 'SKILL.md')
+  if (existsSync(repoSkill)) {
+    const raw = readFileSync(repoSkill, 'utf8')
+    return raw.replace(SKILL_MARKER_RE, `<!-- orca-worker-model-skill:v${MANAGED_VERSION}:en -->`)
+  }
+  return [
+    '---',
+    'name: worker-model',
+    'description: Resolve and switch Orca Bot sub-worker models via the Worker Model Console MCP server or CLI.',
+    '---',
+    '',
+    `<!-- orca-worker-model-skill:v${MANAGED_VERSION}:en -->`,
+    '',
+    '# Worker Model Routing',
+    '',
+    'Call `resolve_worker_model` from the `worker-model` MCP server (or splice `$(worker-model flags --bot <botKey>)`) before starting a sub-worker unless the owner explicitly named a model for this turn.',
+    ''
+  ].join('\n')
+}
+
+export function inspectSkillTargets(preferredLocale: Locale): SkillTargetStatus[] {
+  const targets: Array<{ id: SkillTargetId; labelZh: string; labelEn: string }> = [
+    { id: 'agents', labelZh: '通用 Agent Skills (~/.agents/skills)', labelEn: 'Shared Agent Skills (~/.agents/skills)' },
+    { id: 'claude', labelZh: 'Claude Code Skills (~/.claude/skills)', labelEn: 'Claude Code Skills (~/.claude/skills)' }
+  ]
+  return targets.map((t) => {
+    const path = skillTargetPath(t.id)
+    if (!existsSync(path)) {
+      return { id: t.id, path, state: 'missing', installedVersion: null, installedLocale: null }
+    }
+    try {
+      const content = readFileSync(path, 'utf8')
+      const match = content.match(SKILL_MARKER_RE)
+      if (!match) {
+        return { id: t.id, path, state: 'unmanaged', installedVersion: null, installedLocale: null }
+      }
+      const ver = Number(match[1])
+      const loc = match[2] === 'zh' || match[2] === 'en' ? match[2] : null
+      const upToDate = ver >= MANAGED_VERSION && (!loc || loc === preferredLocale)
+      return {
+        id: t.id,
+        path,
+        state: upToDate ? 'current' : 'outdated',
+        installedVersion: ver,
+        installedLocale: loc
+      }
+    } catch {
+      return { id: t.id, path, state: 'unmanaged', installedVersion: null, installedLocale: null }
+    }
+  })
+}
+
+export function installSkill(target: SkillTargetId, locale: Locale): void {
+  const path = skillTargetPath(target)
+  writeAtomic(path, buildSkillContent(locale), 0o644)
+}
+
+export function uninstallSkill(target: SkillTargetId): void {
+  const path = skillTargetPath(target)
+  if (!existsSync(path)) return
+  const content = readFileSync(path, 'utf8')
+  if (!SKILL_MARKER_RE.test(content)) {
+    throw new Error('该目录中的 SKILL.md 不是插件托管文件，已取消移除。')
+  }
+  rmSync(dirname(path), { recursive: true, force: true })
+}
+
+// ───────────────────────── Bot SOUL.md 托管区块 ─────────────────────────
+
+export function buildBotSoulBlock(botKey: string, locale: Locale): string {
+  const body =
+    locale === 'en'
+      ? `- Sub-worker model routing: never hardcode \`--agent / --model / --effort\`. Call the \`worker-model\` MCP tool \`resolve_worker_model\` with \`bot: "${botKey}"\` (or splice \`$(worker-model flags --bot ${botKey})\`) before dispatching a worker; use \`fallback: true\` / \`--fallback\` if the primary engine is unavailable. Override only when the owner explicitly names a model for the current turn.`
+      : `- 派 worker 的默认模型：不手写 \`--agent / --model / --effort\`；派发前优先调用 \`worker-model\` MCP 工具 \`resolve_worker_model(bot: "${botKey}")\`（或在命令中拼接 \`$(worker-model flags --bot ${botKey})\`），主引擎不可用时改用 \`fallback: true\` / \`--fallback\`；仅当 owner 本轮显式指定模型时覆盖。`
+  return `<!-- orca-worker-model:start v${MANAGED_VERSION} ${locale} -->\n${body}\n<!-- orca-worker-model:end -->`
+}
+
+export function inspectBotSoulContent(content: string): BotSoulStatus {
+  const match = content.match(SOUL_START_RE)
+  if (match) {
+    const version = match[1] ? Number(match[1]) : 1
+    return version >= MANAGED_VERSION ? 'managed' : 'outdated'
+  }
+  if (content.includes('worker-model flags') || content.includes('resolve_worker_model')) {
+    return 'legacy'
+  }
+  return 'none'
+}
+
+export function inspectBotSoulFile(botKey: string): BotSoulStatus {
+  const soulPath = join(getOrcaHome(), 'bots', botKey, 'SOUL.md')
+  if (!existsSync(soulPath)) return 'none'
+  try {
+    return inspectBotSoulContent(readFileSync(soulPath, 'utf8'))
+  } catch {
+    return 'none'
+  }
+}
+
+/** 写入或无损升级 Bot SOUL.md 中的托管接入区块；若存在旧版单行规则则就地替换为托管区块。 */
+export function wireBotSoulFile(botKey: string, locale: Locale): BotSoulStatus {
+  const soulPath = join(getOrcaHome(), 'bots', botKey, 'SOUL.md')
+  if (!existsSync(soulPath)) {
+    throw new Error(locale === 'en' ? `SOUL.md not found for bot [${botKey}].` : `未找到 Bot [${botKey}] 的 SOUL.md 文件。`)
+  }
+  const content = readFileSync(soulPath, 'utf8')
+  const block = buildBotSoulBlock(botKey, locale)
+
+  let next: string
+  if (SOUL_BLOCK_RE.test(content)) {
+    next = content.replace(SOUL_BLOCK_RE, `\n${block}\n`)
+  } else if (LEGACY_SOUL_LINE_RE.test(content)) {
+    next = content.replace(LEGACY_SOUL_LINE_RE, block)
+  } else {
+    next = `${content.trimEnd()}\n\n${block}\n`
+  }
+
+  writeAtomic(soulPath, `${next.trimEnd()}\n`)
+  return 'managed'
+}
+
+/** 从 Bot SOUL.md 中移除插件托管区块（或旧版单行接入规则），保留其余内容。 */
+export function unwireBotSoulFile(botKey: string, locale: Locale): BotSoulStatus {
+  const soulPath = join(getOrcaHome(), 'bots', botKey, 'SOUL.md')
+  if (!existsSync(soulPath)) {
+    throw new Error(locale === 'en' ? `SOUL.md not found for bot [${botKey}].` : `未找到 Bot [${botKey}] 的 SOUL.md 文件。`)
+  }
+  const content = readFileSync(soulPath, 'utf8')
+  let next = content
+  if (SOUL_BLOCK_RE.test(next)) {
+    next = next.replace(SOUL_BLOCK_RE, '\n')
+  } else if (LEGACY_SOUL_LINE_RE.test(next)) {
+    next = next.replace(LEGACY_SOUL_LINE_RE, '')
+  } else {
+    return 'none'
+  }
+  next = next.replace(/\n{3,}/g, '\n\n')
+  writeAtomic(soulPath, `${next.trimEnd()}\n`)
+  return inspectBotSoulFile(botKey)
+}
+
+export function inspectIntegrationStatus(locale: Locale): IntegrationStatus {
+  const mcpPath = getManagedMcpPath()
+  const mcpReady = existsSync(mcpPath)
+  return {
+    mcpServerName: 'worker-model',
+    mcpPath,
+    mcpReady,
+    cli: inspectCliStatus(),
+    skills: inspectSkillTargets(locale),
+    managedVersion: MANAGED_VERSION
+  }
+}

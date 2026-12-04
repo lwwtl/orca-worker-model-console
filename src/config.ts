@@ -1,0 +1,369 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
+import type {
+  BotOverrideConfig,
+  ConfigAction,
+  DiscoveredAgent,
+  ModelSpec,
+  OverrideMode,
+  OverrideSpec,
+  ResolutionSource,
+  WorkerModelConfig
+} from './protocol.ts'
+
+export const DEFAULT_CONFIG: WorkerModelConfig = {
+  version: 1,
+  default: { agent: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
+  fallback: { agent: 'codex', effort: 'high' },
+  override: null,
+  bots: {},
+  presets: {}
+}
+
+export function getUserHome(): string {
+  return process.env.ORCA_WORKER_MODEL_HOME?.trim() || homedir()
+}
+
+export function getOrcaHome(): string {
+  return process.env.ORCA_HOME?.trim() || join(getUserHome(), '.orca')
+}
+
+export function getConfigPath(): string {
+  return process.env.ORCA_WORKER_MODEL_CONFIG?.trim() || join(getOrcaHome(), 'worker-model.json')
+}
+
+export function getLocalCliPath(): string {
+  return join(getUserHome(), '.local', 'bin', 'worker-model')
+}
+
+export function todayIso(now = new Date()): string {
+  const year = now.getFullYear()
+  const month = String(now.getMonth() + 1).padStart(2, '0')
+  const day = String(now.getDate()).padStart(2, '0')
+  return `${year}-${month}-${day}`
+}
+
+function cloneDefault(): WorkerModelConfig {
+  return JSON.parse(JSON.stringify(DEFAULT_CONFIG)) as WorkerModelConfig
+}
+
+function preferredEffortFor(efforts: readonly { value: string }[]): string | undefined {
+  return (
+    efforts.find((e) => e.value === 'high')?.value ??
+    efforts.find((e) => e.value === 'medium')?.value ??
+    efforts[0]?.value
+  )
+}
+
+function specFromAgent(agent: DiscoveredAgent): ModelSpec {
+  const model = agent.models.find((m) => m.isDefault) ?? agent.models[0]
+  if (!model) return { agent: agent.id }
+  const effort = preferredEffortFor(model.efforts)
+  return effort ? { agent: agent.id, model: model.id, effort } : { agent: agent.id, model: model.id }
+}
+
+/** 仅在配置文件尚不存在时，根据本机发现的已安装 Agent 与模型动态生成开箱即用的初始配置。 */
+export function buildInitialConfig(agents: readonly DiscoveredAgent[]): WorkerModelConfig {
+  if (agents.length === 0) return cloneDefault()
+  const withModels = agents.filter((a) => a.models.length > 0)
+  const primary = withModels.find((a) => a.isDefault) ?? withModels[0] ?? agents[0]
+  const secondary = withModels.find((a) => a.id !== primary.id) ?? agents.find((a) => a.id !== primary.id) ?? primary
+
+  const presets: Record<string, ModelSpec> = {}
+  for (const agent of withModels.slice(0, 3)) {
+    for (const model of agent.models.slice(0, 2)) {
+      const slug = model.id
+        .replace(/^[^/]+\//, '')
+        .toLowerCase()
+        .replace(/[^a-z0-9-]+/g, '-')
+        .replace(/^-|-$/g, '')
+        .slice(0, 28)
+      if (!slug || presets[slug]) continue
+      const effort = preferredEffortFor(model.efforts)
+      presets[slug] = effort ? { agent: agent.id, model: model.id, effort } : { agent: agent.id, model: model.id }
+    }
+  }
+
+  return {
+    version: 1,
+    default: specFromAgent(primary),
+    fallback: specFromAgent(secondary),
+    override: null,
+    bots: {},
+    presets
+  }
+}
+
+export function sanitizeSpec(raw: unknown): ModelSpec {
+  const obj = typeof raw === 'object' && raw !== null ? (raw as Record<string, unknown>) : {}
+  const agent = typeof obj.agent === 'string' ? obj.agent.trim() : ''
+  if (!agent) {
+    throw new Error('缺少有效的 Agent 标识。')
+  }
+  const spec: ModelSpec = { agent }
+  const model = typeof obj.model === 'string' ? obj.model.trim() : ''
+  const effort = typeof obj.effort === 'string' ? obj.effort.trim() : ''
+  if (model) {
+    spec.model = model
+    if (effort) spec.effort = effort
+  }
+  return spec
+}
+
+function sanitizeOverride(raw: unknown): OverrideSpec | null {
+  if (!raw || typeof raw !== 'object') return null
+  const obj = raw as Record<string, unknown>
+  if (typeof obj.agent !== 'string' || !obj.agent.trim()) return null
+  const base = sanitizeSpec(obj)
+  const out: OverrideSpec = { ...base }
+  if (typeof obj.expires === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(obj.expires.trim())) {
+    out.expires = obj.expires.trim()
+  } else if (obj.expires === null) {
+    out.expires = null
+  }
+  if (typeof obj.note === 'string' && obj.note.trim()) {
+    out.note = obj.note.trim().slice(0, 120)
+  }
+  return out
+}
+
+export function normalizeConfig(raw: unknown, seed: WorkerModelConfig = cloneDefault()): WorkerModelConfig {
+  if (!raw || typeof raw !== 'object') return JSON.parse(JSON.stringify(seed)) as WorkerModelConfig
+  const obj = raw as Record<string, unknown>
+
+  const out: WorkerModelConfig = {
+    version: typeof obj.version === 'number' ? obj.version : 1,
+    default: safeSpecOr(obj.default, seed.default),
+    fallback: safeSpecOr(obj.fallback, seed.fallback),
+    override: sanitizeOverride(obj.override),
+    bots: {},
+    presets: {}
+  }
+
+  if (obj.bots && typeof obj.bots === 'object') {
+    for (const [key, val] of Object.entries(obj.bots as Record<string, unknown>)) {
+      if (!key.trim() || !val || typeof val !== 'object') continue
+      const entry = val as Record<string, unknown>
+      const normalized: BotOverrideConfig = {}
+      if (entry.default && typeof entry.default === 'object') {
+        try {
+          normalized.default = sanitizeSpec(entry.default)
+        } catch {
+          // ignore malformed entry
+        }
+      }
+      const ov = sanitizeOverride(entry.override)
+      if (ov) normalized.override = ov
+      if (entry.fallback && typeof entry.fallback === 'object') {
+        try {
+          normalized.fallback = sanitizeSpec(entry.fallback)
+        } catch {
+          // ignore malformed entry
+        }
+      }
+      if (normalized.default || normalized.override || normalized.fallback) {
+        out.bots[key.trim()] = normalized
+      }
+    }
+  }
+
+  if (obj.presets && typeof obj.presets === 'object') {
+    for (const [name, val] of Object.entries(obj.presets as Record<string, unknown>)) {
+      if (!name.trim() || !val || typeof val !== 'object') continue
+      try {
+        out.presets[name.trim()] = sanitizeSpec(val)
+      } catch {
+        // ignore malformed preset
+      }
+    }
+  } else {
+    out.presets = { ...seed.presets }
+  }
+
+  return out
+}
+
+function safeSpecOr(raw: unknown, fallback: ModelSpec): ModelSpec {
+  try {
+    return sanitizeSpec(raw)
+  } catch {
+    return { ...fallback }
+  }
+}
+
+export function loadConfig(configPath = getConfigPath(), agents: readonly DiscoveredAgent[] = []): WorkerModelConfig {
+  const seed = agents.length > 0 ? buildInitialConfig(agents) : cloneDefault()
+  if (!existsSync(configPath)) return seed
+  try {
+    const parsed = JSON.parse(readFileSync(configPath, 'utf8')) as unknown
+    return normalizeConfig(parsed, seed)
+  } catch {
+    return seed
+  }
+}
+
+export function saveConfig(config: WorkerModelConfig, configPath = getConfigPath()): void {
+  const dir = dirname(configPath)
+  mkdirSync(dir, { recursive: true })
+  const tmpPath = `${configPath}.tmp.${process.pid}.${Date.now()}`
+  writeFileSync(tmpPath, `${JSON.stringify(config, null, 2)}\n`, 'utf8')
+  renameSync(tmpPath, configPath)
+}
+
+export function isOverrideActive(override: OverrideSpec | null | undefined, today = todayIso()): boolean {
+  if (!override || !override.agent) return false
+  if (!override.expires) return true
+  return today <= override.expires
+}
+
+export function resolveEffectiveForBot(
+  config: WorkerModelConfig,
+  botKey?: string | null,
+  today = todayIso()
+): { spec: OverrideSpec; source: ResolutionSource } {
+  const botCfg = botKey ? config.bots[botKey] : undefined
+  if (botCfg?.override && isOverrideActive(botCfg.override, today)) {
+    return { spec: botCfg.override, source: 'bot.override' }
+  }
+  if (config.override && isOverrideActive(config.override, today)) {
+    return { spec: config.override, source: 'global.override' }
+  }
+  if (botCfg?.default?.agent) {
+    return { spec: botCfg.default, source: 'bot.default' }
+  }
+  return { spec: config.default, source: 'global.default' }
+}
+
+function shellQuote(arg: string): string {
+  if (/^[A-Za-z0-9_./:@+=,-]+$/.test(arg)) return arg
+  return `'${arg.replace(/'/g, "'\\''")}'`
+}
+
+export function formatFlags(spec: ModelSpec): string {
+  const parts = ['--agent', spec.agent]
+  if (spec.model) {
+    parts.push('--model', spec.model)
+    if (spec.effort) {
+      parts.push('--effort', spec.effort)
+    }
+  }
+  return parts.map(shellQuote).join(' ')
+}
+
+function buildOverride(
+  spec: ModelSpec,
+  mode: OverrideMode,
+  expires: string | undefined,
+  note: string | undefined,
+  today: string
+): OverrideSpec {
+  const clean = sanitizeSpec(spec)
+  const out: OverrideSpec = { ...clean }
+  if (mode === 'today') {
+    out.expires = today
+  } else if (mode === 'date') {
+    const cleanDate = (expires ?? '').trim()
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+      throw new Error('过期日期格式须为 YYYY-MM-DD。')
+    }
+    out.expires = cleanDate
+  } else {
+    out.expires = null
+  }
+  if (note && note.trim()) {
+    out.note = note.trim().slice(0, 120)
+  }
+  return out
+}
+
+export function applyConfigAction(
+  current: WorkerModelConfig,
+  action: ConfigAction,
+  today = todayIso()
+): WorkerModelConfig {
+  const next = normalizeConfig(JSON.parse(JSON.stringify(current)))
+
+  switch (action.type) {
+    case 'setGlobalOverride': {
+      next.override = buildOverride(action.spec, action.mode, action.expires, action.note, today)
+      return next
+    }
+    case 'clearGlobalOverride': {
+      next.override = null
+      return next
+    }
+    case 'setGlobalDefault': {
+      next.default = sanitizeSpec(action.spec)
+      if (action.clearOverride) {
+        next.override = null
+      }
+      return next
+    }
+    case 'setGlobalFallback': {
+      next.fallback = sanitizeSpec(action.spec)
+      return next
+    }
+    case 'setBotOverride': {
+      const botKey = action.botKey.trim()
+      if (!botKey) throw new Error('Bot 标识不能为空。')
+      const entry = next.bots[botKey] ?? {}
+      entry.override = buildOverride(action.spec, action.mode, action.expires, action.note, today)
+      next.bots[botKey] = entry
+      return next
+    }
+    case 'clearBotOverride': {
+      const botKey = action.botKey.trim()
+      const entry = next.bots[botKey]
+      if (entry) {
+        delete entry.override
+        if (!entry.default && !entry.fallback) delete next.bots[botKey]
+      }
+      return next
+    }
+    case 'setBotDefault': {
+      const botKey = action.botKey.trim()
+      if (!botKey) throw new Error('Bot 标识不能为空。')
+      if (action.spec === null) {
+        const entry = next.bots[botKey]
+        if (entry) {
+          delete entry.default
+          if (!entry.override && !entry.fallback) delete next.bots[botKey]
+        }
+      } else {
+        const entry = next.bots[botKey] ?? {}
+        entry.default = sanitizeSpec(action.spec)
+        next.bots[botKey] = entry
+      }
+      return next
+    }
+    case 'resetAllOverrides': {
+      next.override = null
+      for (const [botKey, entry] of Object.entries(next.bots)) {
+        delete entry.override
+        if (!entry.default && !entry.fallback) delete next.bots[botKey]
+      }
+      return next
+    }
+    case 'savePreset': {
+      const name = action.name.trim()
+      if (!name || name.length > 32) throw new Error('预设名称长度需在 1–32 字符内。')
+      next.presets[name] = sanitizeSpec(action.spec)
+      return next
+    }
+    case 'deletePreset': {
+      delete next.presets[action.name.trim()]
+      return next
+    }
+    case 'wireBotSoul':
+    case 'wireAllBotSouls':
+    case 'unwireBotSoul': {
+      return next
+    }
+  }
+}
+
+export function shortModelLabel(spec: ModelSpec): string {
+  const model = spec.model || spec.agent
+  return model.replace(/^cc2\//, '').replace(/^magpie\//, '')
+}

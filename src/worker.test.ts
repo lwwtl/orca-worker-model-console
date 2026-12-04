@@ -1,0 +1,482 @@
+import { execFileSync } from 'node:child_process'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import { applyConfigAction, buildInitialConfig, DEFAULT_CONFIG, formatFlags, resolveEffectiveForBot } from './config.ts'
+import {
+  botDefaultShadowed,
+  botHasOwnSetting,
+  findQuotaPool,
+  poolHeadline,
+  poolRemainingPercent
+} from './protocol.ts'
+import { parseAgyUsage, parseCodexRateLimits, parseRelayUsage } from './quota.ts'
+import {
+  addGroupItem,
+  createModelGroup,
+  DEFAULT_PREFS,
+  deleteModelGroup,
+  isModelPinned,
+  moveGroupItem,
+  moveModelGroup,
+  parsePrefs,
+  removeGroupItem,
+  renameModelGroup,
+  resetPoolPins,
+  selectPoolChips,
+  togglePinnedModel
+} from './prefs.ts'
+import * as main from './worker.ts'
+
+const PLUGIN_ROOT = dirname(dirname(fileURLToPath(import.meta.url)))
+
+function withIsolatedEnv<T>(fn: (paths: { home: string; orcaHome: string; configPath: string }) => Promise<T>): Promise<T> {
+  const home = mkdtempSync(join(tmpdir(), 'orca-worker-model-test-'))
+  const orcaHome = join(home, '.orca')
+  const configPath = join(orcaHome, 'worker-model.json')
+  mkdirSync(orcaHome, { recursive: true })
+
+  const saved = {
+    ORCA_WORKER_MODEL_HOME: process.env.ORCA_WORKER_MODEL_HOME,
+    ORCA_HOME: process.env.ORCA_HOME,
+    ORCA_WORKER_MODEL_CONFIG: process.env.ORCA_WORKER_MODEL_CONFIG,
+    ORCA_WORKER_MODEL_OFFLINE: process.env.ORCA_WORKER_MODEL_OFFLINE
+  }
+  process.env.ORCA_WORKER_MODEL_HOME = home
+  process.env.ORCA_HOME = orcaHome
+  process.env.ORCA_WORKER_MODEL_CONFIG = configPath
+  process.env.ORCA_WORKER_MODEL_OFFLINE = '1'
+
+  return fn({ home, orcaHome, configPath }).finally(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    rmSync(home, { recursive: true, force: true })
+  })
+}
+
+test('precedence, shadowed bot default visibility, and setGlobalDefault(clearOverride)', () => {
+  let cfg = structuredClone(DEFAULT_CONFIG)
+  cfg = applyConfigAction(
+    cfg,
+    {
+      type: 'setBotDefault',
+      botKey: 'bot-2',
+      spec: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'max' }
+    },
+    '2026-12-02'
+  )
+
+  assert.equal(resolveEffectiveForBot(cfg, 'bot-2', '2026-12-02').source, 'bot.default')
+  assert.equal(resolveEffectiveForBot(cfg, 'gemini', '2026-12-02').source, 'global.default')
+
+  // Global --today override beats bot-2 default on 2026-12-02, expires on 2026-12-03
+  cfg = applyConfigAction(
+    cfg,
+    {
+      type: 'setGlobalOverride',
+      spec: { agent: 'claude', model: 'claude-opus-5-5', effort: 'medium' },
+      mode: 'today',
+      note: 'refactor'
+    },
+    '2026-12-02'
+  )
+  const bot2Resolved = resolveEffectiveForBot(cfg, 'bot-2', '2026-12-02')
+  assert.equal(bot2Resolved.source, 'global.override')
+  assert.equal(
+    botHasOwnSetting({ botOverrideActive: false, botDefault: cfg.bots['bot-2'].default ?? null }),
+    true
+  )
+  assert.equal(
+    botDefaultShadowed({
+      botOverrideActive: false,
+      botDefault: cfg.bots['bot-2'].default ?? null,
+      source: bot2Resolved.source
+    }),
+    true
+  )
+  assert.equal(resolveEffectiveForBot(cfg, 'bot-2', '2026-12-03').source, 'bot.default')
+
+  // Date override (inclusive)
+  cfg = applyConfigAction(
+    cfg,
+    {
+      type: 'setGlobalOverride',
+      spec: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' },
+      mode: 'date',
+      expires: '2026-12-05'
+    },
+    '2026-12-02'
+  )
+  assert.equal(resolveEffectiveForBot(cfg, 'gemini', '2026-12-05').source, 'global.override')
+  assert.equal(resolveEffectiveForBot(cfg, 'gemini', '2026-12-06').source, 'global.default')
+
+  // Set global default with clearOverride=true immediately clears active override
+  cfg = applyConfigAction(
+    cfg,
+    {
+      type: 'setGlobalDefault',
+      spec: { agent: 'antigravity', model: 'gemini-4-hydrogen', effort: 'high' },
+      clearOverride: true
+    },
+    '2026-12-02'
+  )
+  assert.equal(cfg.override, null)
+  assert.equal(resolveEffectiveForBot(cfg, 'gemini', '2026-12-02').source, 'global.default')
+  assert.equal(formatFlags(resolveEffectiveForBot(cfg, 'gemini', '2026-12-02').spec), '--agent antigravity --model gemini-4-hydrogen --effort high')
+})
+
+test('initial config adapts dynamically to discovered local agents', () => {
+  const cfg = buildInitialConfig([
+    {
+      id: 'codex',
+      name: 'Codex',
+      isDefault: true,
+      modelSource: 'orca-catalog',
+      models: [{ id: 'gpt-6.2-sol', label: 'GPT-6.2-Sol', isDefault: true, efforts: [{ value: 'high', label: 'High' }] }]
+    },
+    {
+      id: 'claude',
+      name: 'Claude Code',
+      isDefault: false,
+      modelSource: 'orca-catalog',
+      models: [{ id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5', efforts: [{ value: 'medium', label: 'Medium' }] }]
+    }
+  ])
+  assert.equal(cfg.default.agent, 'codex')
+  assert.equal(cfg.default.model, 'gpt-6.2-sol')
+  assert.equal(cfg.fallback.agent, 'claude')
+  assert.ok(Object.keys(cfg.presets).length >= 2)
+})
+
+test('worker manages MCP sync, SOUL upgrade/unwire, Skill install, CLI wrapper, locale, and relay clear', async () => {
+  await withIsolatedEnv(async ({ home, orcaHome }) => {
+    const botsDir = join(orcaHome, 'bots', 'gemini')
+    mkdirSync(botsDir, { recursive: true })
+    writeFileSync(join(botsDir, 'bot.json'), JSON.stringify({ id: 'uuid-1', name: 'Delivery Bot', agent: 'antigravity' }))
+    writeFileSync(
+      join(botsDir, 'SOUL.md'),
+      '# Delivery Bot\n\n- Keep things clean.\n- 派 worker：$(worker-model flags --bot gemini)\n'
+    )
+
+    const host = mockHost()
+    const worker = await mountWorker(main, { host })
+
+    const initial = await worker.request('state.get')
+    assert.equal(initial.integration.mcpReady, true)
+    assert.equal(existsSync(initial.integration.mcpPath), true)
+    assert.equal(initial.bots.length, 1)
+    assert.equal(initial.bots[0].soulStatus, 'legacy')
+
+    // Upgrade legacy SOUL line to managed block without losing surrounding text
+    const afterWire = await worker.request('config.apply', { type: 'wireBotSoul', botKey: 'gemini' })
+    assert.equal(afterWire.bots[0].soulStatus, 'managed')
+    const wiredSoul = readFileSync(join(botsDir, 'SOUL.md'), 'utf8')
+    assert.ok(wiredSoul.includes('# Delivery Bot'))
+    assert.ok(wiredSoul.includes('Keep things clean.'))
+    assert.ok(wiredSoul.includes('<!-- orca-worker-model:start'))
+    assert.ok(wiredSoul.includes('resolve_worker_model'))
+
+    // Unwire cleanly removes managed block while preserving original SOUL content
+    const afterUnwire = await worker.request('config.apply', { type: 'unwireBotSoul', botKey: 'gemini' })
+    assert.equal(afterUnwire.bots[0].soulStatus, 'none')
+    const unwiredSoul = readFileSync(join(botsDir, 'SOUL.md'), 'utf8')
+    assert.ok(unwiredSoul.includes('Keep things clean.'))
+    assert.ok(!unwiredSoul.includes('orca-worker-model:start'))
+
+    // Batch upgrade/wire multiple bots in one action
+    const bot2Dir = join(orcaHome, 'bots', 'bot-2')
+    mkdirSync(bot2Dir, { recursive: true })
+    writeFileSync(join(bot2Dir, 'bot.json'), JSON.stringify({ id: 'uuid-2', name: 'QA Bot', agent: 'codex' }))
+    writeFileSync(
+      join(bot2Dir, 'SOUL.md'),
+      '# QA Bot\n\n- Verify carefully.\n- 派 worker：$(worker-model flags --bot bot-2)\n'
+    )
+    const afterBatchWire = await worker.request('config.apply', {
+      type: 'wireAllBotSouls',
+      botKeys: ['gemini', 'bot-2', 'gemini']
+    })
+    assert.equal(afterBatchWire.bots.length, 2)
+    assert.equal(afterBatchWire.bots.every((b) => b.soulStatus === 'managed'), true)
+    const bot2Soul = readFileSync(join(bot2Dir, 'SOUL.md'), 'utf8')
+    assert.ok(bot2Soul.includes('Verify carefully.'))
+    assert.ok(bot2Soul.includes('resolve_worker_model'))
+    assert.ok(!bot2Soul.includes('- 派 worker：$(worker-model flags --bot bot-2)'))
+
+    // Skill install, locale switch triggers outdated state, then remove
+    const afterLocaleZh = await worker.request('locale.configure', { pref: 'zh' })
+    assert.equal(afterLocaleZh.locale, 'zh')
+    const afterSkillInstall = await worker.request('integration.skill', { target: 'agents', action: 'install' })
+    const agentsSkill = afterSkillInstall.integration.skills.find((s) => s.id === 'agents')!
+    assert.equal(agentsSkill.state, 'current')
+    assert.equal(existsSync(join(home, '.agents', 'skills', 'worker-model', 'SKILL.md')), true)
+
+    const afterLocaleEn = await worker.request('locale.configure', { pref: 'en' })
+    assert.equal(afterLocaleEn.locale, 'en')
+    assert.equal(afterLocaleEn.integration.skills.find((s) => s.id === 'agents')?.state, 'outdated')
+
+    const afterSkillRemove = await worker.request('integration.skill', { target: 'agents', action: 'uninstall' })
+    assert.equal(afterSkillRemove.integration.skills.find((s) => s.id === 'agents')?.state, 'missing')
+
+    // Managed CLI install & uninstall
+    const afterCliInstall = await worker.request('integration.cli', { action: 'install' })
+    assert.equal(afterCliInstall.integration.cli.state, 'managed')
+    const afterCliRemove = await worker.request('integration.cli', { action: 'uninstall' })
+    assert.equal(afterCliRemove.integration.cli.state, 'missing')
+
+    // Relay configure & clear
+    const afterRelay = await worker.request('relay.configure', { url: 'https://relay.example.com/v1', key: 'sk-test-123' })
+    assert.equal(afterRelay.relay.url, 'https://relay.example.com')
+    assert.equal(afterRelay.relay.hasKey, true)
+    const afterRelayClear = await worker.request('relay.clear')
+    assert.equal(afterRelayClear.relay.url, null)
+    assert.equal(afterRelayClear.relay.hasKey, false)
+
+    assert.equal(worker.refusals.length, 0)
+    await worker.deactivate()
+  })
+})
+
+test('manifest mcpServers entry boots real stdio MCP JSON-RPC session and CLI flags', async () => {
+  await withIsolatedEnv(async ({ orcaHome, configPath }) => {
+    const host = mockHost()
+    const worker = await mountWorker(main, { host })
+    await worker.request('state.get')
+    await worker.deactivate()
+
+    const manifest = JSON.parse(readFileSync(join(PLUGIN_ROOT, 'orca-plugin.json'), 'utf8')) as {
+      contributes: { mcpServers: Array<{ command: string; args: string[] }> }
+    }
+    const server = manifest.contributes.mcpServers[0]
+    assert.ok(server && server.command === 'node')
+
+    const requests = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } },
+      { jsonrpc: '2.0', method: 'notifications/initialized' },
+      { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+      {
+        jsonrpc: '2.0',
+        id: 3,
+        method: 'tools/call',
+        params: {
+          name: 'set_worker_model',
+          arguments: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'max', scope: 'today', note: 'sprint' }
+        }
+      },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: {} } },
+      { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'clear_worker_model_override', arguments: { all: true } } }
+    ]
+
+    const stdout = execFileSync(server.command, server.args, {
+      input: `${requests.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      encoding: 'utf8',
+      env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    })
+
+    const responses = stdout
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line) as { id: number; result?: { protocolVersion?: string; tools?: Array<{ name: string }>; content?: Array<{ text: string }> } })
+    assert.equal(responses.length, 5)
+    assert.equal(responses[0].result?.protocolVersion, '2025-03-26')
+    assert.ok(responses[1].result?.tools?.some((t) => t.name === 'resolve_worker_model'))
+
+    const resolvedPayload = JSON.parse(responses[3].result?.content?.[0]?.text ?? '{}') as { flags: string; note: string }
+    assert.equal(resolvedPayload.flags, '--agent codex --model gpt-6.2-sol --effort max')
+    assert.equal(resolvedPayload.note, 'sprint')
+
+    // CLI mode compatibility on synced mcp.mjs
+    const syncedMcp = join(orcaHome, 'worker-model', 'mcp.mjs')
+    const flagsOut = execFileSync('node', [syncedMcp, 'flags'], {
+      encoding: 'utf8',
+      env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    }).trim()
+    assert.ok(flagsOut.startsWith('--agent '))
+  })
+})
+
+test('quota parsing: agy usage groups and Orca codex rate limits map onto model pools', () => {
+  const pools = parseAgyUsage({
+    status: 'SUCCESS',
+    command: {
+      name: 'usage',
+      data: {
+        groups: [
+          {
+            name: 'Gemini Models',
+            buckets: [
+              { id: 'gemini-weekly', window: 'weekly', remaining_fraction: 0.5358, reset_time: '2026-12-08T06:03:57Z' },
+              { id: 'gemini-5h', window: '5h', remaining_fraction: 0.5267, reset_time: '2026-12-02T12:03:57Z' }
+            ]
+          },
+          {
+            name: 'Claude and GPT models',
+            buckets: [
+              { id: '3p-weekly', window: 'weekly', remaining_fraction: 0.7885, reset_time: '2026-12-07T08:42:39Z' },
+              { id: '3p-5h', window: '5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }
+            ]
+          }
+        ]
+      }
+    }
+  })
+  assert.deepEqual(
+    pools.map((p) => p.id),
+    ['antigravity:gemini', 'antigravity:3p']
+  )
+  assert.deepEqual(
+    pools[0].windows.map((w) => [w.kind, w.remainingPercent]),
+    [
+      ['5h', 52.7],
+      ['weekly', 53.6]
+    ]
+  )
+  assert.equal(pools[1].windows[0].resetsAt, null)
+  assert.throws(() => parseAgyUsage({ status: 'ERROR', response: 'not signed in' }), /not signed in/)
+
+  const codex = parseCodexRateLimits({
+    rateLimits: {
+      codex: {
+        status: 'ok',
+        planType: 'pro',
+        updatedAt: 1796208766234,
+        session: null,
+        weekly: { usedPercent: 5, windowMinutes: 10080, resetsAt: 1796791569000 }
+      }
+    }
+  })
+  assert.equal(codex.plan, 'Pro')
+  assert.deepEqual(codex.pools[0].windows, [{ kind: 'weekly', remainingPercent: 95, resetsAt: 1796791569000 }])
+  assert.throws(() => parseCodexRateLimits({ rateLimits: { codex: { status: 'unavailable', error: 'signed out' } } }), /signed out/)
+
+  const keyLimited = parseRelayUsage(
+    {
+      isValid: true,
+      mode: 'quota_limited',
+      quota: { limit: 500, remaining: 420, unit: 'USD', used: 80 },
+      remaining: 420,
+      rate_limits: [{ window: '5h', limit: 20, used: 15, remaining: 5, reset_at: '2026-12-02T12:00:00Z' }],
+      usage: { today: { actual_cost: 3.2, cost: 4, requests: 12 } }
+    },
+    'relay.example.com'
+  )
+  assert.deepEqual(keyLimited.money, {
+    unit: 'USD',
+    remaining: 420,
+    limit: 500,
+    basis: 'quota_limited',
+    todayCost: 3.2,
+    todayRequests: 12
+  })
+  assert.deepEqual(keyLimited.windows, [{ kind: '5h', remainingPercent: 25, resetsAt: Date.parse('2026-12-02T12:00:00Z') }])
+  assert.equal(poolRemainingPercent(keyLimited), 25)
+
+  const wallet = parseRelayUsage({ isValid: true, mode: 'unrestricted', planName: 'Wallet', remaining: 88.5, unit: 'USD' }, 'h')
+  assert.equal(poolRemainingPercent(wallet), null)
+  assert.equal(poolHeadline(wallet), '$88.50')
+  assert.throws(() => parseRelayUsage({ isValid: false, status: 'expired' }, 'h'), /expired/)
+
+  const quota = {
+    refreshing: false,
+    providers: [
+      { id: 'antigravity' as const, name: 'Antigravity', status: 'ok' as const, error: null, plan: null, updatedAt: 1, pools },
+      { id: 'codex' as const, name: 'Codex', status: 'ok' as const, error: null, plan: 'Pro', updatedAt: 1, pools: codex.pools },
+      { id: 'relay' as const, name: 'Relay', status: 'ok' as const, error: null, plan: null, updatedAt: 1, pools: [wallet] }
+    ]
+  }
+  assert.equal(findQuotaPool(quota, { agent: 'antigravity', model: 'claude-opus-5-5' })?.id, 'antigravity:3p')
+  assert.equal(poolRemainingPercent(findQuotaPool(quota, { agent: 'antigravity', model: 'gemini-4-neon' })!), 52.7)
+  assert.equal(findQuotaPool(quota, { agent: 'codex', model: 'gpt-6.2-sol' })?.id, 'codex')
+  assert.equal(findQuotaPool(quota, { agent: 'codex', model: 'cc2/claude-opus-5-5' }), null)
+  assert.equal(findQuotaPool(quota, { agent: 'claude', model: 'cc2/claude-opus-5-5' })?.id, 'relay')
+})
+
+test('pool model pinning and custom model groups persistence & ordering', () => {
+  const models = [
+    { id: 'claude-opus-5-5', label: 'Opus 5.5', efforts: [] },
+    { id: 'claude-sonnet-5-5', label: 'Sonnet 5.5', efforts: [] },
+    { id: 'claude-haiku-5-5', label: 'Haiku 5.5', efforts: [], isNew: true },
+    { id: 'cc2/deepseek-r1', label: 'DeepSeek R1', efforts: [] }
+  ]
+
+  // Manual pin controls exposed chips while still keeping active & newly discovered models visible
+  let prefs = structuredClone(DEFAULT_PREFS)
+  let toggled = togglePinnedModel(prefs, 'relay', 'cc2/deepseek-r1')
+  prefs = toggled.prefs
+  assert.equal(toggled.pinned, true)
+  assert.equal(isModelPinned(prefs, 'relay', 'cc2/deepseek-r1'), true)
+
+  const exposed = selectPoolChips({
+    poolId: 'relay',
+    agentId: 'claude',
+    models,
+    prefs,
+    activeSpecs: [{ agent: 'claude', model: 'claude-opus-5-5' }],
+    referencedSpecs: [
+      { agent: 'claude', model: 'claude-opus-5-5' },
+      { agent: 'claude', model: 'claude-sonnet-5-5' }
+    ]
+  })
+  assert.deepEqual(
+    exposed.map((m) => m.id),
+    ['cc2/deepseek-r1', 'claude-opus-5-5', 'claude-haiku-5-5']
+  )
+
+  // Reset pool pins restores automatic selection (referenced + new)
+  prefs = resetPoolPins(prefs, 'relay')
+  assert.equal(isModelPinned(prefs, 'relay', 'cc2/deepseek-r1'), false)
+  const autoExposed = selectPoolChips({
+    poolId: 'relay',
+    agentId: 'claude',
+    models,
+    prefs,
+    activeSpecs: [{ agent: 'claude', model: 'claude-opus-5-5' }],
+    referencedSpecs: [
+      { agent: 'claude', model: 'claude-opus-5-5' },
+      { agent: 'claude', model: 'claude-sonnet-5-5' }
+    ]
+  })
+  assert.deepEqual(
+    autoExposed.map((m) => m.id),
+    ['claude-opus-5-5', 'claude-sonnet-5-5', 'claude-haiku-5-5']
+  )
+
+  // Custom model groups CRUD, dedup/effort update, item & group ordering, and parsePrefs round-trip
+  const g1 = createModelGroup(prefs, '重度重构', { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high' })
+  prefs = g1.prefs
+  const g2 = createModelGroup(prefs, '日常轻量')
+  prefs = g2.prefs
+
+  const addRes = addGroupItem(prefs, g1.group.id, { agent: 'codex', model: 'gpt-6.2-sol', effort: 'max' })
+  assert.equal(addRes.status, 'added')
+  prefs = addRes.prefs
+
+  const dupRes = addGroupItem(prefs, g1.group.id, { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' })
+  assert.equal(dupRes.status, 'updated')
+  prefs = dupRes.prefs
+  assert.equal(prefs.groups[0].items.length, 2)
+  assert.equal(prefs.groups[0].items[1].effort, 'high')
+
+  prefs = moveGroupItem(prefs, g1.group.id, 1, -1)
+  assert.equal(prefs.groups[0].items[0].model, 'gpt-6.2-sol')
+
+  prefs = moveModelGroup(prefs, g2.group.id, -1)
+  assert.equal(prefs.groups[0].id, g2.group.id)
+
+  prefs = renameModelGroup(prefs, g2.group.id, '快速问答')
+  assert.equal(prefs.groups[0].name, '快速问答')
+
+  const reparsed = parsePrefs(JSON.parse(JSON.stringify(prefs)))
+  assert.equal(reparsed.groups.length, 2)
+  assert.equal(reparsed.groups[0].name, '快速问答')
+  assert.equal(reparsed.groups[1].items[0].model, 'gpt-6.2-sol')
+
+  prefs = removeGroupItem(prefs, g1.group.id, 'codex', 'gpt-6.2-sol')
+  assert.equal(prefs.groups.find((g) => g.id === g1.group.id)?.items.length, 1)
+
+  prefs = deleteModelGroup(prefs, g2.group.id)
+  assert.equal(prefs.groups.length, 1)
+})

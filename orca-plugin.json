@@ -1,0 +1,85 @@
+{
+  "$schema": "https://raw.githubusercontent.com/stablyai/orca/main/docs/schemas/plugins/orca-plugin.v2.schema.json",
+  "manifestVersion": 2,
+  "id": "worker-model",
+  "name": "Worker Model Console",
+  "version": "1.0.0",
+  "description": "Quota-aware visual console for Orca Bot sub-worker models, with custom model groups, a zero-dependency built-in MCP server, managed Skill/SOUL routing, and bilingual EN/ZH UI.",
+  "license": "MIT",
+  "author": {
+    "name": "lwwtl",
+    "url": "https://github.com/lwwtl"
+  },
+  "repository": "https://github.com/lwwtl/orca-worker-model-console",
+  "homepage": "https://github.com/lwwtl/orca-worker-model-console#readme",
+  "icon": "assets/icon.png",
+  "cover": {
+    "path": "assets/cover.png",
+    "alt": "Worker Model Console showing live quota pools, custom model groups, and built-in MCP and SOUL.md setup"
+  },
+  "screenshots": [
+    {
+      "path": "assets/screenshot-dark.png",
+      "alt": "Dark theme views of Worker Model Console: quota pools and custom groups, model picker with 4-mode scope, and MCP/Skill/SOUL setup",
+      "caption": "Quota pools, 4-mode model picker, and one-click MCP/SOUL setup (dark theme)",
+      "theme": "dark"
+    },
+    {
+      "path": "assets/screenshot-light.png",
+      "alt": "Light theme views of Worker Model Console: quota pools and custom groups, model picker with 4-mode scope, and MCP/Skill/SOUL setup",
+      "caption": "Quota pools, 4-mode model picker, and one-click MCP/SOUL setup (light theme)",
+      "theme": "light"
+    }
+  ],
+  "engines": {
+    "orca": ">=1.4.276"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "commands": [
+      {
+        "id": "panel.open",
+        "title": "Open Worker Model Console"
+      }
+    ],
+    "panels": [
+      {
+        "id": "worker-model",
+        "title": "Worker Models",
+        "icon": "bot",
+        "entry": "src/panel.html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "active-model",
+        "text": "Worker Model",
+        "icon": "zap",
+        "tooltip": "Open Worker Model Console to view quotas and switch worker models",
+        "tone": "neutral",
+        "command": "panel.open"
+      }
+    ],
+    "mcpServers": [
+      {
+        "name": "worker-model",
+        "command": "node",
+        "args": [
+          "--input-type=module",
+          "-e",
+          "import{homedir}from'node:os';import{join}from'node:path';import{pathToFileURL}from'node:url';await import(pathToFileURL(join(process.env.ORCA_HOME?.trim()||join(homedir(),'.orca'),'worker-model','mcp.mjs')).href)"
+        ]
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "secrets:own"
+    }
+  ]
+}
