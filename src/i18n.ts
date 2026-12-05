@@ -1,5 +1,13 @@
 // 中英双语词典（零外部依赖，面板与接入引导共享）。
-import type { BotSoulStatus, Locale, LocalePref, QuotaPoolId, QuotaWindowKind, SkillTargetId } from './protocol.ts'
+import type {
+  BotSoulStatus,
+  Locale,
+  LocalePref,
+  QuotaPoolId,
+  QuotaWindowKind,
+  SkillTargetId,
+  WorktreePolicy
+} from './protocol.ts'
 
 export type Skin = 'sage' | 'warm' | 'mist'
 
@@ -303,6 +311,7 @@ export function createDict(locale: Locale) {
     botUpdatedNotice: (name: string) => (zh ? `已更新 ${name} 的模型配置` : `Updated model for ${name}`),
     botClearedOverrideNotice: (name: string) => (zh ? `已清除 ${name} 的独立覆盖` : `Cleared override for ${name}`),
     botClearedDefaultNotice: (name: string) => (zh ? `${name} 已恢复跟随全员` : `${name} now follows global model`),
+    botClearedWorktreeNotice: (name: string) => (zh ? `${name} 工作区挂载已恢复跟随全局` : `${name} worktree placement now follows global`),
     configureModel: zh ? '设模型' : 'Model',
     soulTagManaged: zh ? 'SOUL 已接入' : 'SOUL synced',
     soulTagManagedTip: zh ? '已接入最新 SOUL.md 托管规则，点击前往接入中心管理' : 'Using latest managed SOUL.md rule; click to open Integration',
@@ -385,6 +394,95 @@ export function createDict(locale: Locale) {
       zh ? `已为 ${count} 个 Bot 一键升级/同步 SOUL.md 托管规则` : `Synced managed SOUL.md rules for ${count} bots`,
     soulUnwiredNotice: (name: string) => (zh ? `已从 ${name} 的 SOUL.md 移除托管规则` : `Removed managed rule from ${name} SOUL.md`),
     noLocalSoulBots: zh ? '未检测到含本地 SOUL.md 的 Bot 目录' : 'No local bots with SOUL.md found',
+
+    // Worktree placement (--worktree)
+    worktreeLabel: zh ? '新建工作区挂载位置 (--worktree)' : 'New worktree placement (--worktree)',
+    worktreeBotLabel: zh ? '新建工作区挂载' : 'New worktree placement',
+    worktreeInherit: zh ? '跟随全局' : 'Global',
+    worktreeOption(policy: WorktreePolicy, compact = false): string {
+      if (policy === 'new-child') return zh ? (compact ? 'Bot 下' : '挂在 Bot 下') : compact ? 'Bot child' : 'Under Bot'
+      if (policy === 'new-top-level') return zh ? (compact ? '项目根' : '挂在项目根下') : compact ? 'Repo root' : 'Repo root'
+      return zh ? (compact ? '自选' : '由 Bot 自选') : compact ? 'Auto' : 'Bot decides'
+    },
+    worktreeHeroBadge(policy: WorktreePolicy): string {
+      if (policy === 'new-child') return zh ? '工作区：挂在 Bot 下' : 'Worktree: Under Bot'
+      if (policy === 'new-top-level') return zh ? '工作区：项目根下' : 'Worktree: Repo root'
+      return zh ? '工作区：由 Bot 自选' : 'Worktree: Auto'
+    },
+    worktreeHeroTip(policy: WorktreePolicy): string {
+      const flag = policy === 'auto' ? 'auto' : `--worktree ${policy}`
+      return zh
+        ? `新建子 Worker 工作区默认策略（${flag}），点击前往「设置 → 模型」调整`
+        : `Default new-worktree placement (${flag}); click to adjust in Settings → Models`
+    },
+    worktreeHint(policy: WorktreePolicy): string {
+      if (policy === 'new-child') {
+        return zh
+          ? '新建工作区统一传 --worktree new-child，挂在发起方 Bot 下折叠归类、不刷屏项目列表；复用已有工作区时自动跟随原位置。'
+          : 'Passes --worktree new-child for new workspaces so tasks nest under the triggering Bot; reusing an existing workspace keeps its location.'
+      }
+      if (policy === 'new-top-level') {
+        return zh
+          ? '新建工作区统一传 --worktree new-top-level，平级挂在仓库根下便于人工直接接管；复用已有工作区时自动跟随原位置。'
+          : 'Passes --worktree new-top-level so new workspaces appear at the repository root; reusing an existing workspace keeps its location.'
+      }
+      return zh
+        ? '不强制指定 --worktree，由 Bot 按任务需要自行选择挂在 Bot 下或项目根下。'
+        : 'Does not force --worktree; each Bot chooses placement per task.'
+    },
+    worktreeBotStatus(effective: WorktreePolicy, source: 'bot' | 'global'): string {
+      const label =
+        effective === 'new-child'
+          ? zh
+            ? '挂在 Bot 下 (--worktree new-child)'
+            : 'Under Bot (--worktree new-child)'
+          : effective === 'new-top-level'
+            ? zh
+              ? '挂在项目根下 (--worktree new-top-level)'
+              : 'Repo root (--worktree new-top-level)'
+            : zh
+              ? '由 Bot 自选'
+              : 'Bot decides'
+      return source === 'bot'
+        ? zh
+          ? `当前生效：${label}（该 Bot 独立设定）`
+          : `Active: ${label} (bot override)`
+        : zh
+          ? `当前生效：${label}（跟随全局）`
+          : `Active: ${label} (follows global)`
+    },
+    savedGlobalWorktreeNotice(policy: WorktreePolicy): string {
+      const label =
+        policy === 'new-child'
+          ? zh
+            ? '挂在 Bot 下'
+            : 'Under Bot'
+          : policy === 'new-top-level'
+            ? zh
+              ? '挂在项目根下'
+              : 'Repo root'
+            : zh
+              ? '由 Bot 自选'
+              : 'Bot decides'
+      return zh ? `全局新建工作区策略已设为：${label}` : `Global worktree placement set to: ${label}`
+    },
+    savedBotWorktreeNotice(name: string, policy: WorktreePolicy | null): string {
+      if (!policy) return zh ? `${name} 工作区挂载已恢复跟随全局` : `${name} worktree placement now follows global`
+      const label =
+        policy === 'new-child'
+          ? zh
+            ? '挂在 Bot 下'
+            : 'Under Bot'
+          : policy === 'new-top-level'
+            ? zh
+              ? '挂在项目根下'
+              : 'Repo root'
+            : zh
+              ? '由 Bot 自选'
+              : 'Bot decides'
+      return zh ? `${name} 新建工作区策略已设为：${label}` : `${name} worktree placement set to: ${label}`
+    },
+    worktreeEnvLabel: zh ? '工作区策略' : 'Worktree flag',
 
     // Settings: Defaults & Fallback
     secDefaults: zh ? '全局默认与回退' : 'Global Default & Fallback',

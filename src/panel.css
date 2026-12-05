@@ -86,7 +86,7 @@ small, .mut { color: var(--mut); }
   100% { box-shadow: 0 0 0 0 transparent; }
 }
 .enter { animation: rise 0.22s var(--ease) both; animation-delay: calc(var(--i, 0) * 18ms); }
-.pc.flash, .set-card.flash { animation: flashRing 0.9s var(--ease); }
+.pc.flash, .set-card.flash, .rule-row.flash { animation: flashRing 0.9s var(--ease); border-radius: 8px; }
 
 /* ───────── 按钮 ───────── */
 .btn {

@@ -504,7 +504,7 @@ test('version upgrade detection, update.ack, and integration.syncAll across Skil
 
     // First snapshot after upgrade from 1.0.0 detects version change and outdated managed assets
     const snap = await worker1.request('state.get')
-    assert.equal(snap.pluginVersion, '1.1.0')
+    assert.equal(snap.pluginVersion, '1.2.0')
     assert.equal(snap.updatedFromVersion, '1.0.0')
     assert.equal(snap.mcpRuntimeUpdated, true)
     assert.equal(snap.integration.skills.find((s) => s.id === 'agents')?.state, 'outdated')
@@ -515,7 +515,7 @@ test('version upgrade detection, update.ack, and integration.syncAll across Skil
     assert.equal(afterSync.updatedFromVersion, null)
     assert.equal(afterSync.integration.skills.find((s) => s.id === 'agents')?.state, 'current')
     assert.equal(afterSync.bots[0].soulStatus, 'managed')
-    assert.equal(host.data().storage['plugin.lastSeenVersion'], '1.1.0')
+    assert.equal(host.data().storage['plugin.lastSeenVersion'], '1.2.0')
     await worker1.deactivate()
 
     // Pure update.ack flow clears updatedFromVersion without mutating files
@@ -525,8 +525,96 @@ test('version upgrade detection, update.ack, and integration.syncAll across Skil
     assert.equal(snap2.updatedFromVersion, '0.9.0')
     const afterAck = await worker2.request('update.ack')
     assert.equal(afterAck.updatedFromVersion, null)
-    assert.equal(host2.data().storage['plugin.lastSeenVersion'], '1.1.0')
+    assert.equal(host2.data().storage['plugin.lastSeenVersion'], '1.2.0')
 
     await worker2.deactivate()
+  })
+})
+
+test('global and per-bot worktree placement policy across config, worker, MCP, and CLI', async () => {
+  await withIsolatedEnv(async ({ orcaHome, configPath }) => {
+    const botDir = join(orcaHome, 'bots', 'bot-1')
+    mkdirSync(botDir, { recursive: true })
+    writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'uuid-wt', name: 'Delivery', agent: 'antigravity' }))
+    writeFileSync(join(botDir, 'SOUL.md'), '# Delivery\n')
+
+    const host = mockHost()
+    const worker = await mountWorker(main, { host })
+
+    const s0 = await worker.request('state.get')
+    assert.equal(s0.globalWorktree, 'auto')
+    assert.equal(s0.globalWorktreeFlag, null)
+    assert.equal(s0.bots[0].worktree, 'auto')
+    assert.equal(s0.bots[0].worktreeSource, 'global')
+
+    // Global worktree set to new-child flows to bots
+    const s1 = await worker.request('config.apply', { type: 'setGlobalWorktree', worktree: 'new-child' })
+    assert.equal(s1.globalWorktree, 'new-child')
+    assert.equal(s1.globalWorktreeFlag, '--worktree new-child')
+    assert.equal(s1.bots[0].worktree, 'new-child')
+    assert.equal(s1.bots[0].worktreeSource, 'global')
+
+    // Per-bot worktree override beats global and survives resetAllOverrides
+    const s2 = await worker.request('config.apply', { type: 'setBotWorktree', botKey: 'bot-1', worktree: 'new-top-level' })
+    assert.equal(s2.bots[0].worktree, 'new-top-level')
+    assert.equal(s2.bots[0].worktreeSource, 'bot')
+    assert.equal(s2.bots[0].botWorktree, 'new-top-level')
+    assert.equal(botHasOwnSetting(s2.bots[0]), true)
+
+    const s3 = await worker.request('config.apply', { type: 'resetAllOverrides' })
+    assert.equal(s3.bots[0].botWorktree, 'new-top-level')
+
+    // Managed v3 SOUL.md includes worktreeFlag rule
+    const s4 = await worker.request('config.apply', { type: 'wireBotSoul', botKey: 'bot-1' })
+    assert.equal(s4.bots[0].soulStatus, 'managed')
+    const soulText = readFileSync(join(botDir, 'SOUL.md'), 'utf8')
+    assert.ok(soulText.includes('worktreeFlag'))
+    assert.ok(soulText.includes('--worktree id:'))
+
+    // Verify synced mcp.mjs CLI & MCP resolution
+    const syncedMcp = join(orcaHome, 'worker-model', 'mcp.mjs')
+    const wtGlobalOut = execFileSync('node', [syncedMcp, 'worktree'], {
+      encoding: 'utf8',
+      env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    }).trim()
+    assert.equal(wtGlobalOut, '--worktree new-child')
+
+    const wtBotOut = execFileSync('node', [syncedMcp, 'worktree', '--bot', 'bot-1'], {
+      encoding: 'utf8',
+      env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    }).trim()
+    assert.equal(wtBotOut, '--worktree new-top-level')
+
+    const flagsWithWt = execFileSync('node', [syncedMcp, 'flags', '--bot', 'bot-1', '--with-worktree'], {
+      encoding: 'utf8',
+      env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    }).trim()
+    assert.ok(flagsWithWt.endsWith('--worktree new-top-level'))
+
+    const mcpReq = [
+      { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } },
+      { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot-1' } } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'set_worker_model', arguments: { bot: 'bot-1', worktree: 'inherit' } } },
+      { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot-1' } } }
+    ]
+    const mcpOut = execFileSync('node', [syncedMcp, '--mcp'], {
+      input: `${mcpReq.map((r) => JSON.stringify(r)).join('\n')}\n`,
+      encoding: 'utf8',
+      env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    })
+    const resps = mcpOut
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { result?: { content?: Array<{ text: string }> } })
+    const r1 = JSON.parse(resps[1].result?.content?.[0]?.text ?? '{}') as { worktree: string; worktreeFlag: string; startFlags: string }
+    assert.equal(r1.worktree, 'new-top-level')
+    assert.equal(r1.worktreeFlag, '--worktree new-top-level')
+    assert.ok(r1.startFlags.endsWith('--worktree new-top-level'))
+
+    const r2 = JSON.parse(resps[3].result?.content?.[0]?.text ?? '{}') as { worktree: string; worktreeSource: string }
+    assert.equal(r2.worktree, 'new-child')
+    assert.equal(r2.worktreeSource, 'global')
+
+    await worker.deactivate()
   })
 })

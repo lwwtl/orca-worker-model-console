@@ -44,7 +44,8 @@ import {
   type QuotaPoolId,
   type QuotaProviderState,
   type QuotaWindow,
-  type SkillTargetId
+  type SkillTargetId,
+  type WorktreePolicy
 } from './protocol.ts'
 
 type DraftSpec = { agent: string; model: string; effort: string; customModel: boolean }
@@ -775,12 +776,18 @@ function mainCard(snap: DashboardSnapshot, d: Dict): string {
     ? `<div class="hero-quota"><b class="lvl-txt ${lvlClass(l === 'ok' ? 'ok' : l)}">${esc(headline)}</b><span>${esc(d.heroQuotaLabel(isMoneyOnly))}</span></div>`
     : ''
 
+  const worktreePill =
+    snap.globalWorktree !== 'auto'
+      ? `<button type="button" class="tag line" data-act="open-worktree-sec" title="${esc(d.worktreeHeroTip(snap.globalWorktree))}">${esc(d.worktreeHeroBadge(snap.globalWorktree))}</button>`
+      : ''
+
   return `<section class="main enter ${snap.globalOverrideActive ? 'override' : ''}" data-key="main" style="--i:0">
     <div class="grow">
       <small>${esc(`${d.allBots} · ${scope} · ${d.followingCount(following)}`)}</small>
       <div class="row wrap"><span class="title">${esc(modelTitle(eff, snap.agents))}</span>${eff.effort ? `<span class="tag ${snap.globalOverrideActive ? 'hot' : ''}">${esc(eff.effort)}</span>` : ''}</div>
       <div class="row wrap meta-row">
         <span class="tag line">${esc(sourceName)}</span>
+        ${worktreePill}
       </div>
       ${snap.globalOverrideActive && eff.note ? `<div class="note">${esc(d.notePrefix(eff.note))}</div>` : ''}
     </div>
@@ -1107,6 +1114,7 @@ function specPicker(key: DraftKey, agents: readonly DiscoveredAgent[], disabled:
 
 function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict): string {
   const custom = botHasOwnSetting(bot)
+  const hasModelCustom = bot.botOverrideActive || bot.botDefault !== null
   const shadowed = botDefaultShadowed(bot)
   const specLine = `${specSummary(bot.effective, snap.agents)} · ${d.sourceLabel(bot.source, bot.effective.expires, snap.today)}`
   const shadowedLine =
@@ -1117,6 +1125,28 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
       : bot.soulStatus === 'legacy' || bot.soulStatus === 'outdated'
         ? `<button type="button" class="tag hot" data-act="open-soul-sec" title="${esc(d.soulTagUpgradeTip)}">${esc(d.soulTagUpgrade)}</button>`
         : ''
+  const botWtTag = bot.botWorktree
+    ? `<span class="tag line" title="${esc(d.worktreeBotStatus(bot.worktree, bot.worktreeSource))}">${esc(d.worktreeOption(bot.botWorktree, true))}</span>`
+    : ''
+
+  const wtChoice = bot.botWorktree ?? 'inherit'
+  const botWorktreeCtl = `<div class="stack tight" style="border-top:1px dashed color-mix(in srgb, var(--bd) 75%, transparent);padding-top:7px">
+    <span class="xs" style="color:var(--mut)">${esc(d.worktreeBotLabel)}</span>
+    <div class="seg-ctl" role="radiogroup" aria-label="${esc(d.worktreeBotLabel)}">${(
+      [
+        ['inherit', d.worktreeInherit],
+        ['auto', d.worktreeOption('auto', true)],
+        ['new-child', d.worktreeOption('new-child', true)],
+        ['new-top-level', d.worktreeOption('new-top-level', true)]
+      ] as const
+    )
+      .map(
+        ([v, label]) =>
+          `<button type="button" role="radio" class="${wtChoice === v ? 'on' : ''}" data-act="bot-worktree" data-bot="${esc(bot.key)}" data-value="${v}" aria-checked="${wtChoice === v}"${attrs({ disabled: ui.busy })}>${esc(label)}</button>`
+      )
+      .join('')}</div>
+    <span class="faint">${esc(d.worktreeBotStatus(bot.worktree, bot.worktreeSource))}</span>
+  </div>`
 
   const editor =
     ui.editingBot === bot.key
@@ -1144,6 +1174,7 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
                 : ''
           }
           <div class="row end">${button(d.cancel, 'bot-cancel')}${button(d.apply, 'bot-apply', { cls: 'primary', icon: ICON.check, data: { bot: bot.key }, disabled: ui.busy || !ui.drafts.bot.agent.trim() })}</div>
+          ${botWorktreeCtl}
         </div>`
       : ''
 
@@ -1154,8 +1185,9 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
           <span class="name">${esc(bot.name)}</span>
           ${bot.paused ? `<span class="tag line">${esc(d.statusPaused)}</span>` : !bot.online ? `<span class="tag line">${esc(d.statusOffline)}</span>` : ''}
           ${soulTag}
+          ${botWtTag}
         </div>
-        <div class="spec ${custom && !shadowed ? '' : 'neutral'}">${esc(specLine)}</div>
+        <div class="spec ${hasModelCustom && !shadowed ? '' : 'neutral'}">${esc(specLine)}</div>
         ${shadowedLine}
       </div>
       <div class="row">
@@ -1275,6 +1307,19 @@ function settingsModelsTab(snap: DashboardSnapshot, d: Dict): string {
         ${button(ui.editingRule === 'fallback' ? d.collapse : d.changeBtn, 'rule-edit', { cls: 'outline', data: { rule: 'fallback' }, disabled: busy })}
       </div>
       ${fallbackEditor}
+    </div>
+    <div class="rule-row" id="set-worktree-row">
+      <div class="row between wrap">
+        <small class="xs">${esc(d.worktreeLabel)}</small>
+        <span class="tag ${snap.globalWorktree === 'auto' ? 'line' : 'acc-pill'}">${esc(snap.globalWorktreeFlag ?? d.worktreeOption('auto'))}</span>
+      </div>
+      <div class="seg-ctl" role="radiogroup" aria-label="${esc(d.worktreeLabel)}">${(['auto', 'new-child', 'new-top-level'] as const)
+        .map(
+          (p) =>
+            `<button type="button" role="radio" class="${snap.globalWorktree === p ? 'on' : ''}" data-act="global-worktree" data-value="${p}" aria-checked="${snap.globalWorktree === p}"${attrs({ disabled: busy })}>${esc(d.worktreeOption(p))}</button>`
+        )
+        .join('')}</div>
+      <span class="faint">${esc(d.worktreeHint(snap.globalWorktree))}</span>
     </div>
   </div>`
 
@@ -1582,6 +1627,8 @@ function settingsAppearanceTab(snap: DashboardSnapshot, d: Dict): string {
       <dd><code>${esc(snap.configPath)}</code>${snap.configExists ? '' : `<span class="faint">${esc(d.configNotWrittenYet)}</span>`}</dd>
       <dt>${esc(d.activeFlagsLabel)}</dt>
       <dd><code>${esc(snap.globalFlags)}</code></dd>
+      <dt>${esc(d.worktreeEnvLabel)}</dt>
+      <dd><code>${esc(snap.globalWorktreeFlag ?? d.worktreeOption('auto'))}</code></dd>
       ${snap.agents.map((a) => `<dt>${esc(a.name)}</dt><dd>${esc(d.agentModelsCount(a.models.length))}</dd>`).join('')}
     </dl>
     ${snap.discoveryWarnings.map((w) => `<div class="xs" style="color:var(--warn-fg)">${esc(d.warningText(w))}</div>`).join('')}
@@ -1782,6 +1829,7 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
   'open-integration-sec': () => openSettings('integration'),
   'open-soul-sec': () => openSettings('integration', 'set-soul-card'),
   'open-groups-sec': () => openSettings('models'),
+  'open-worktree-sec': () => openSettings('models', 'set-worktree-row'),
   'open-group-add': (el, snap) => {
     const groupId = el.dataset.group ?? ''
     if (!groupId || !snap) return
@@ -2042,14 +2090,30 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
       render()
     })
   },
+  'global-worktree': (el) => {
+    const val = el.dataset.value
+    if (val !== 'auto' && val !== 'new-child' && val !== 'new-top-level') return
+    void runAction({ type: 'setGlobalWorktree', worktree: val }, dict().savedGlobalWorktreeNotice(val))
+  },
+  'bot-worktree': (el, snap) => {
+    const bot = snap?.bots.find((b) => b.key === el.dataset.bot)
+    if (!bot) return
+    const val = el.dataset.value
+    const next: WorktreePolicy | null =
+      val === 'inherit' ? null : val === 'auto' || val === 'new-child' || val === 'new-top-level' ? val : null
+    if (val !== 'inherit' && next === null) return
+    void runAction({ type: 'setBotWorktree', botKey: bot.key, worktree: next }, dict().savedBotWorktreeNotice(bot.name, next))
+  },
   'bot-clear': (el, snap) => {
     const bot = snap?.bots.find((b) => b.key === el.dataset.bot)
     if (!bot) return
     const d = dict()
     if (bot.botOverrideActive) {
       void runAction({ type: 'clearBotOverride', botKey: bot.key }, d.botClearedOverrideNotice(bot.name))
-    } else {
+    } else if (bot.botDefault) {
       void runAction({ type: 'setBotDefault', botKey: bot.key, spec: null }, d.botClearedDefaultNotice(bot.name))
+    } else if (bot.botWorktree) {
+      void runAction({ type: 'setBotWorktree', botKey: bot.key, worktree: null }, d.botClearedWorktreeNotice(bot.name))
     }
   },
   'bot-wire': (el, snap) => {

@@ -9,7 +9,8 @@ import type {
   OverrideMode,
   OverrideSpec,
   ResolutionSource,
-  WorkerModelConfig
+  WorkerModelConfig,
+  WorktreePolicy
 } from './protocol.ts'
 
 export const DEFAULT_CONFIG: WorkerModelConfig = {
@@ -17,8 +18,26 @@ export const DEFAULT_CONFIG: WorkerModelConfig = {
   default: { agent: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
   fallback: { agent: 'codex', effort: 'high' },
   override: null,
+  worktree: 'auto',
   bots: {},
   presets: {}
+}
+
+export function parseWorktreePolicy(raw: unknown): WorktreePolicy | null {
+  return raw === 'auto' || raw === 'new-child' || raw === 'new-top-level' ? raw : null
+}
+
+export function formatWorktreeFlag(policy: WorktreePolicy): string | null {
+  return policy === 'new-child' || policy === 'new-top-level' ? `--worktree ${policy}` : null
+}
+
+export function resolveWorktreeForBot(
+  config: WorkerModelConfig,
+  botKey?: string | null
+): { policy: WorktreePolicy; source: 'bot' | 'global' } {
+  const botPolicy = botKey ? parseWorktreePolicy(config.bots[botKey]?.worktree) : null
+  if (botPolicy) return { policy: botPolicy, source: 'bot' }
+  return { policy: parseWorktreePolicy(config.worktree) ?? 'auto', source: 'global' }
 }
 
 export function getUserHome(): string {
@@ -90,6 +109,7 @@ export function buildInitialConfig(agents: readonly DiscoveredAgent[]): WorkerMo
     default: specFromAgent(primary),
     fallback: specFromAgent(secondary),
     override: null,
+    worktree: 'auto',
     bots: {},
     presets
   }
@@ -137,6 +157,7 @@ export function normalizeConfig(raw: unknown, seed: WorkerModelConfig = cloneDef
     default: safeSpecOr(obj.default, seed.default),
     fallback: safeSpecOr(obj.fallback, seed.fallback),
     override: sanitizeOverride(obj.override),
+    worktree: parseWorktreePolicy(obj.worktree) ?? seed.worktree ?? 'auto',
     bots: {},
     presets: {}
   }
@@ -162,7 +183,9 @@ export function normalizeConfig(raw: unknown, seed: WorkerModelConfig = cloneDef
           // ignore malformed entry
         }
       }
-      if (normalized.default || normalized.override || normalized.fallback) {
+      const wt = parseWorktreePolicy(entry.worktree)
+      if (wt) normalized.worktree = wt
+      if (normalized.default || normalized.override || normalized.fallback || normalized.worktree) {
         out.bots[key.trim()] = normalized
       }
     }
@@ -304,6 +327,12 @@ export function applyConfigAction(
       next.fallback = sanitizeSpec(action.spec)
       return next
     }
+    case 'setGlobalWorktree': {
+      const policy = parseWorktreePolicy(action.worktree)
+      if (!policy) throw new Error('无效的工作区挂载策略。')
+      next.worktree = policy
+      return next
+    }
     case 'setBotOverride': {
       const botKey = action.botKey.trim()
       if (!botKey) throw new Error('Bot 标识不能为空。')
@@ -317,7 +346,7 @@ export function applyConfigAction(
       const entry = next.bots[botKey]
       if (entry) {
         delete entry.override
-        if (!entry.default && !entry.fallback) delete next.bots[botKey]
+        if (!entry.default && !entry.fallback && !entry.worktree) delete next.bots[botKey]
       }
       return next
     }
@@ -328,7 +357,7 @@ export function applyConfigAction(
         const entry = next.bots[botKey]
         if (entry) {
           delete entry.default
-          if (!entry.override && !entry.fallback) delete next.bots[botKey]
+          if (!entry.override && !entry.fallback && !entry.worktree) delete next.bots[botKey]
         }
       } else {
         const entry = next.bots[botKey] ?? {}
@@ -337,11 +366,29 @@ export function applyConfigAction(
       }
       return next
     }
+    case 'setBotWorktree': {
+      const botKey = action.botKey.trim()
+      if (!botKey) throw new Error('Bot 标识不能为空。')
+      if (action.worktree === null) {
+        const entry = next.bots[botKey]
+        if (entry) {
+          delete entry.worktree
+          if (!entry.default && !entry.override && !entry.fallback) delete next.bots[botKey]
+        }
+      } else {
+        const policy = parseWorktreePolicy(action.worktree)
+        if (!policy) throw new Error('无效的工作区挂载策略。')
+        const entry = next.bots[botKey] ?? {}
+        entry.worktree = policy
+        next.bots[botKey] = entry
+      }
+      return next
+    }
     case 'resetAllOverrides': {
       next.override = null
       for (const [botKey, entry] of Object.entries(next.bots)) {
         delete entry.override
-        if (!entry.default && !entry.fallback) delete next.bots[botKey]
+        if (!entry.default && !entry.fallback && !entry.worktree) delete next.bots[botKey]
       }
       return next
     }

@@ -2,6 +2,7 @@
 
 export type Locale = 'zh' | 'en'
 export type LocalePref = 'auto' | Locale
+export type WorktreePolicy = 'auto' | 'new-child' | 'new-top-level'
 
 export type ModelSpec = {
   agent: string
@@ -18,6 +19,8 @@ export type BotOverrideConfig = {
   default?: ModelSpec
   override?: OverrideSpec | null
   fallback?: ModelSpec
+  /** 单 Bot 新建子 Worker 工作区的挂载位置策略；缺省时跟随全局 worktree 设置。 */
+  worktree?: WorktreePolicy
 }
 
 export type WorkerModelConfig = {
@@ -25,6 +28,8 @@ export type WorkerModelConfig = {
   default: ModelSpec
   fallback: ModelSpec
   override: OverrideSpec | null
+  /** 全局新建子 Worker 工作区的挂载位置策略（auto 由 Bot 自选 / new-child 挂在 Bot 下 / new-top-level 挂在项目根下）。 */
+  worktree: WorktreePolicy
   bots: Record<string, BotOverrideConfig>
   presets: Record<string, ModelSpec>
 }
@@ -111,11 +116,16 @@ export type DiscoveredBotView = {
   botDefault: ModelSpec | null
   botOverride: OverrideSpec | null
   botOverrideActive: boolean
+  worktree: WorktreePolicy
+  worktreeSource: 'bot' | 'global'
+  botWorktree: WorktreePolicy | null
 }
 
-/** 该 Bot 是否存在独立模型配置（含单 Bot 覆盖或专属默认，即便专属默认当前被全局覆盖暂时压住）。 */
-export function botHasOwnSetting(bot: Pick<DiscoveredBotView, 'botOverrideActive' | 'botDefault'>): boolean {
-  return bot.botOverrideActive || bot.botDefault !== null
+/** 该 Bot 是否存在独立配置（含单 Bot 覆盖、专属默认或独立工作区挂载策略）。 */
+export function botHasOwnSetting(
+  bot: Pick<DiscoveredBotView, 'botOverrideActive' | 'botDefault'> & { botWorktree?: WorktreePolicy | null }
+): boolean {
+  return bot.botOverrideActive || bot.botDefault !== null || Boolean(bot.botWorktree)
 }
 
 /** 该 Bot 的专属默认是否正被全局覆盖暂时压住。 */
@@ -246,6 +256,8 @@ export type DashboardSnapshot = {
   globalSource: 'global.override' | 'global.default'
   globalFlags: string
   globalOverrideActive: boolean
+  globalWorktree: WorktreePolicy
+  globalWorktreeFlag: string | null
   fallbackFlags: string
   bots: DiscoveredBotView[]
   agents: DiscoveredAgent[]
@@ -265,9 +277,11 @@ export type ConfigAction =
   | { type: 'clearGlobalOverride' }
   | { type: 'setGlobalDefault'; spec: ModelSpec; clearOverride?: boolean }
   | { type: 'setGlobalFallback'; spec: ModelSpec }
+  | { type: 'setGlobalWorktree'; worktree: WorktreePolicy }
   | { type: 'setBotOverride'; botKey: string; spec: ModelSpec; mode: OverrideMode; expires?: string; note?: string }
   | { type: 'clearBotOverride'; botKey: string }
   | { type: 'setBotDefault'; botKey: string; spec: ModelSpec | null }
+  | { type: 'setBotWorktree'; botKey: string; worktree: WorktreePolicy | null }
   | { type: 'resetAllOverrides' }
   | { type: 'savePreset'; name: string; spec: ModelSpec }
   | { type: 'deletePreset'; name: string }

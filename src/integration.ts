@@ -13,7 +13,7 @@ import type {
   SkillTargetStatus
 } from './protocol.ts'
 
-export const MANAGED_VERSION = 2
+export const MANAGED_VERSION = 3
 
 const SOUL_START_RE = /<!--\s*orca-worker-model:start(?:\s+v(\d+))?(?:\s+(zh|en))?\s*-->/
 const SOUL_BLOCK_RE = /\n?<!--\s*orca-worker-model:start(?:\s+v\d+)?(?:\s+(?:zh|en))?\s*-->[\s\S]*?<!--\s*orca-worker-model:end\s*-->\n?/
@@ -140,8 +140,8 @@ export function buildSkillContent(locale: Locale): string {
       '',
       '1. **不手写 `--agent / --model / --effort`**：除非 owner 本轮对话显式指定模型，否则一律动态解析。',
       '2. **派发前解析参数**：',
-      '   - **优先（MCP）**：调用 `worker-model` MCP 的 `resolve_worker_model` 工具（传入当前 Bot 标识 `bot`），使用返回的 `flags`（或 `agent / model / effort`）启动 `orca orchestration worker-start`。',
-      '   - **CLI 备选**：若当前会话未启用该 MCP，在命令中拼接 `$(worker-model flags --bot <botKey>)`。',
+      '   - **优先（MCP）**：调用 `worker-model` MCP 的 `resolve_worker_model` 工具（传入当前 Bot 标识 `bot`），使用返回的 `flags`（或 `agent / model / effort`）启动 `orca orchestration worker-start`；新建工作区时遵循返回的 `worktreeFlag`（若有），复用已有工作区时保持 `--worktree id:<id>`。',
+      '   - **CLI 备选**：若当前会话未启用该 MCP，在命令中拼接 `$(worker-model flags --bot <botKey>)`；新建工作区时一并拼接 `$(worker-model worktree --bot <botKey>)`。',
       '3. **主引擎异常回退**：主引擎限流或不可用时，改调 `resolve_worker_model(bot, fallback: true)` 或 `$(worker-model flags --bot <botKey> --fallback)`。',
       '4. **生效优先级**（高 → 低）：',
       '   1. owner 本轮显式指定模型',
@@ -158,6 +158,7 @@ export function buildSkillContent(locale: Locale): string {
       '- 临切到某天：`scope: "date"` + `expires: "YYYY-MM-DD"`',
       '- 持续覆盖直到手动恢复：`scope: "locked"`',
       '- 修改长期默认：`scope: "default"`',
+      '- 调整新建工作区挂载位置：传 `worktree: "new-child"`（挂在 Bot 下）/ `"new-top-level"`（挂在项目根下）/ `"auto"`（由 Bot 自选）/ `"inherit"`（单 Bot 恢复跟随全局）',
       ''
     ].join('\n')
   }
@@ -234,8 +235,8 @@ export function uninstallSkill(target: SkillTargetId): void {
 export function buildBotSoulBlock(botKey: string, locale: Locale): string {
   const body =
     locale === 'en'
-      ? `- Sub-worker model routing: never hardcode \`--agent / --model / --effort\`. Call the \`worker-model\` MCP tool \`resolve_worker_model\` with \`bot: "${botKey}"\` (or splice \`$(worker-model flags --bot ${botKey})\`) before dispatching a worker; use \`fallback: true\` / \`--fallback\` if the primary engine is unavailable. Override only when the owner explicitly names a model for the current turn.`
-      : `- 派 worker 的默认模型：不手写 \`--agent / --model / --effort\`；派发前优先调用 \`worker-model\` MCP 工具 \`resolve_worker_model(bot: "${botKey}")\`（或在命令中拼接 \`$(worker-model flags --bot ${botKey})\`），主引擎不可用时改用 \`fallback: true\` / \`--fallback\`；仅当 owner 本轮显式指定模型时覆盖。`
+      ? `- Sub-worker model & worktree routing: never hardcode \`--agent / --model / --effort\`. Call the \`worker-model\` MCP tool \`resolve_worker_model\` with \`bot: "${botKey}"\` (or splice \`$(worker-model flags --bot ${botKey})\`) before dispatching a worker; use \`fallback: true\` / \`--fallback\` if the primary engine is unavailable. When creating a new worktree, follow the returned \`worktreeFlag\` (or \`$(worker-model worktree --bot ${botKey})\`); keep \`--worktree id:<id>\` when reusing an existing workspace. Override only when the owner explicitly specifies one for the current turn.`
+      : `- 派 worker 的默认模型与工作区位置：不手写 \`--agent / --model / --effort\`；派发前优先调用 \`worker-model\` MCP 工具 \`resolve_worker_model(bot: "${botKey}")\`（或在命令中拼接 \`$(worker-model flags --bot ${botKey})\`），主引擎不可用时改用 \`fallback: true\` / \`--fallback\`；新建工作区时遵循返回的 \`worktreeFlag\`（或 \`$(worker-model worktree --bot ${botKey})\`），复用已有工作区时保持 \`--worktree id:<id>\`；仅当 owner 本轮显式指定时覆盖。`
   return `<!-- orca-worker-model:start v${MANAGED_VERSION} ${locale} -->\n${body}\n<!-- orca-worker-model:end -->`
 }
 

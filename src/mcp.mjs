@@ -4,15 +4,30 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, writeFile
 import { homedir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
-export const MCP_VERSION = '1.1.0'
+export const MCP_VERSION = '1.2.0'
 
 const FALLBACK_DEFAULT_CONFIG = {
   version: 1,
   default: { agent: 'claude', model: 'claude-sonnet-4-5', effort: 'high' },
   fallback: { agent: 'codex', effort: 'high' },
   override: null,
+  worktree: 'auto',
   bots: {},
   presets: {}
+}
+
+export function parseWorktreePolicy(raw) {
+  return raw === 'auto' || raw === 'new-child' || raw === 'new-top-level' ? raw : null
+}
+
+export function formatWorktreeFlag(policy) {
+  return policy === 'new-child' || policy === 'new-top-level' ? `--worktree ${policy}` : null
+}
+
+export function resolveWorktree(cfg, botId = null) {
+  const botPolicy = botId ? parseWorktreePolicy(cfg?.bots?.[botId]?.worktree) : null
+  if (botPolicy) return { policy: botPolicy, source: 'bot' }
+  return { policy: parseWorktreePolicy(cfg?.worktree) ?? 'auto', source: 'global' }
 }
 
 export function getOrcaHome() {
@@ -68,6 +83,7 @@ export function loadConfig(configPath = getConfigPath()) {
       default: safeSpec(parsed.default, FALLBACK_DEFAULT_CONFIG.default),
       fallback: safeSpec(parsed.fallback, FALLBACK_DEFAULT_CONFIG.fallback),
       override: sanitizeOverride(parsed.override),
+      worktree: parseWorktreePolicy(parsed.worktree) ?? 'auto',
       bots: parsed.bots && typeof parsed.bots === 'object' ? parsed.bots : {},
       presets: parsed.presets && typeof parsed.presets === 'object' ? parsed.presets : {}
     }
@@ -194,7 +210,7 @@ const MCP_TOOLS = [
   {
     name: 'resolve_worker_model',
     description:
-      'Resolve the active sub-worker model (--agent / --model / --effort) from Orca Worker Model Console. Call this before spawning a sub-worker (e.g. `orca orchestration worker-start`) instead of hardcoding model flags, unless the owner explicitly requested a specific model for this turn. Pass fallback=true when the primary engine is unavailable.',
+      'Resolve the active sub-worker model (--agent / --model / --effort) and new-worktree placement policy (--worktree new-child | new-top-level) from Orca Worker Model Console. Call this before spawning a sub-worker (e.g. `orca orchestration worker-start`) instead of hardcoding model or worktree placement flags, unless the owner explicitly requested one for this turn. Apply worktreeFlag only when creating a new worktree (keep --worktree id:<existing> when reusing). Pass fallback=true when the primary engine is unavailable.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -223,12 +239,12 @@ const MCP_TOOLS = [
   {
     name: 'set_worker_model',
     description:
-      'Update the global or per-bot sub-worker model in ~/.orca/worker-model.json (immediately reflected in Orca panel and status bar). Use scope="today" for today-only override, "date" with expires="YYYY-MM-DD" for scheduled override, "locked" for an indefinite override until cleared, or "default" to change the baseline default.',
+      'Update the global or per-bot sub-worker model and/or new-worktree placement policy in ~/.orca/worker-model.json (immediately reflected in Orca panel and status bar). Use scope="today" for today-only override, "date" with expires="YYYY-MM-DD" for scheduled override, "locked" for an indefinite override until cleared, or "default" to change the baseline default. You may pass `worktree` alone to update only the worktree placement policy.',
     inputSchema: {
       type: 'object',
       properties: {
         preset: { type: 'string', description: 'Optional preset alias defined in worker-model.json.' },
-        agent: { type: 'string', description: 'Agent id (e.g. antigravity, claude, codex). Required if preset is not given.' },
+        agent: { type: 'string', description: 'Agent id (e.g. antigravity, claude, codex). Required when updating model without preset.' },
         model: { type: 'string', description: 'Optional model id.' },
         effort: { type: 'string', description: 'Optional reasoning effort (e.g. low, medium, high, max).' },
         scope: {
@@ -242,6 +258,12 @@ const MCP_TOOLS = [
         keepOverride: {
           type: 'boolean',
           description: 'When scope="default" globally, keep any active global override instead of clearing it.'
+        },
+        worktree: {
+          type: 'string',
+          enum: ['auto', 'new-child', 'new-top-level', 'inherit'],
+          description:
+            'Optional new-worktree placement policy: "auto" (bot decides), "new-child" (under triggering Bot), "new-top-level" (under repo root), or "inherit" (clear per-bot override when `bot` is given).'
         }
       },
       additionalProperties: false
@@ -274,12 +296,19 @@ function executeMcpTool(name, rawArgs) {
     const fallback = args.fallback === true
     const { spec, source } = resolveEffective(cfg, botId, fallback, today)
     const fb = resolveEffective(cfg, botId, true, today)
+    const wt = resolveWorktree(cfg, botId)
+    const flags = formatFlags(spec)
+    const worktreeFlag = formatWorktreeFlag(wt.policy)
     return {
       bot: botId,
       agent: spec.agent,
       model: spec.model ?? null,
       effort: spec.effort ?? null,
-      flags: formatFlags(spec),
+      flags,
+      worktree: wt.policy,
+      worktreeSource: wt.source,
+      worktreeFlag,
+      startFlags: worktreeFlag ? `${flags} ${worktreeFlag}` : flags,
       source,
       expires: spec.expires ?? null,
       note: spec.note ?? null,
@@ -295,15 +324,20 @@ function executeMcpTool(name, rawArgs) {
   if (name === 'get_worker_model_status') {
     const cfg = loadConfig(configPath)
     const global = resolveEffective(cfg, null, false, today)
+    const globalWt = resolveWorktree(cfg, null)
     const bots = discoverLocalBots().map((b) => {
       const resolved = resolveEffective(cfg, b.id, false, today)
+      const wt = resolveWorktree(cfg, b.id)
       return {
         id: b.id,
         name: b.name,
         botAgent: b.botAgent,
         effective: resolved.spec,
         source: resolved.source,
-        flags: formatFlags(resolved.spec)
+        flags: formatFlags(resolved.spec),
+        worktree: wt.policy,
+        worktreeSource: wt.source,
+        worktreeFlag: formatWorktreeFlag(wt.policy)
       }
     })
     return {
@@ -313,6 +347,8 @@ function executeMcpTool(name, rawArgs) {
         effective: global.spec,
         source: global.source,
         flags: formatFlags(global.spec),
+        worktree: globalWt.policy,
+        worktreeFlag: formatWorktreeFlag(globalWt.policy),
         default: cfg.default,
         override: cfg.override,
         overrideActive: isOverrideActive(cfg.override, today),
@@ -325,51 +361,92 @@ function executeMcpTool(name, rawArgs) {
 
   if (name === 'set_worker_model') {
     const cfg = loadConfig(configPath)
-    let spec
-    if (typeof args.preset === 'string' && args.preset.trim()) {
-      const hit = cfg.presets?.[args.preset.trim()]
-      if (!hit) throw new Error(`Unknown preset "${args.preset.trim()}". Available: ${Object.keys(cfg.presets || {}).join(', ') || '(none)'}`)
-      spec = sanitizeSpec(hit)
-    } else {
-      spec = sanitizeSpec({ agent: args.agent, model: args.model, effort: args.effort })
-    }
-
-    const scope = typeof args.scope === 'string' ? args.scope : 'today'
     const botId = typeof args.bot === 'string' && args.bot.trim() ? resolveBotId(args.bot) : null
 
-    if (scope === 'default') {
-      if (botId) {
-        cfg.bots[botId] = { ...(cfg.bots[botId] || {}), default: spec }
+    const hasModelUpdate =
+      (typeof args.preset === 'string' && Boolean(args.preset.trim())) ||
+      (typeof args.agent === 'string' && Boolean(args.agent.trim()))
+    const hasWorktreeUpdate = typeof args.worktree === 'string' && Boolean(args.worktree.trim())
+    if (!hasModelUpdate && !hasWorktreeUpdate) {
+      throw new Error('Provide either preset/agent to update model or worktree to update placement policy.')
+    }
+
+    if (hasWorktreeUpdate) {
+      const rawWt = args.worktree.trim()
+      if (rawWt === 'inherit') {
+        if (!botId) throw new Error('worktree="inherit" requires a bot target.')
+        const entry = cfg.bots?.[botId]
+        if (entry && typeof entry === 'object') {
+          delete entry.worktree
+          if (!entry.default && !entry.override && !entry.fallback) delete cfg.bots[botId]
+        }
       } else {
-        cfg.default = spec
-        if (args.keepOverride !== true) cfg.override = null
+        const policy = parseWorktreePolicy(rawWt)
+        if (!policy) throw new Error(`Unsupported worktree policy "${rawWt}". Expected auto, new-child, new-top-level, or inherit.`)
+        if (botId) {
+          cfg.bots[botId] = { ...(cfg.bots[botId] || {}), worktree: policy }
+        } else {
+          cfg.worktree = policy
+        }
       }
-      saveConfig(cfg, configPath)
-      const resolved = resolveEffective(cfg, botId, false, today)
-      return { ok: true, scope: 'default', bot: botId, effective: resolved.spec, flags: formatFlags(resolved.spec), source: resolved.source }
     }
 
-    const override = { ...spec }
-    if (scope === 'today') {
-      override.expires = today
-    } else if (scope === 'date') {
-      if (!isIsoDate(args.expires)) throw new Error('expires must be YYYY-MM-DD when scope="date".')
-      override.expires = args.expires.trim()
-    } else if (scope === 'locked') {
-      override.expires = null
-    } else {
-      throw new Error(`Unsupported scope "${scope}". Expected today, date, locked, or default.`)
-    }
-    if (typeof args.note === 'string' && args.note.trim()) override.note = args.note.trim().slice(0, 120)
+    let scope = typeof args.scope === 'string' ? args.scope : 'today'
+    if (hasModelUpdate) {
+      let spec
+      if (typeof args.preset === 'string' && args.preset.trim()) {
+        const hit = cfg.presets?.[args.preset.trim()]
+        if (!hit) throw new Error(`Unknown preset "${args.preset.trim()}". Available: ${Object.keys(cfg.presets || {}).join(', ') || '(none)'}`)
+        spec = sanitizeSpec(hit)
+      } else {
+        spec = sanitizeSpec({ agent: args.agent, model: args.model, effort: args.effort })
+      }
 
-    if (botId) {
-      cfg.bots[botId] = { ...(cfg.bots[botId] || {}), override }
+      if (scope === 'default') {
+        if (botId) {
+          cfg.bots[botId] = { ...(cfg.bots[botId] || {}), default: spec }
+        } else {
+          cfg.default = spec
+          if (args.keepOverride !== true) cfg.override = null
+        }
+      } else {
+        const override = { ...spec }
+        if (scope === 'today') {
+          override.expires = today
+        } else if (scope === 'date') {
+          if (!isIsoDate(args.expires)) throw new Error('expires must be YYYY-MM-DD when scope="date".')
+          override.expires = args.expires.trim()
+        } else if (scope === 'locked') {
+          override.expires = null
+        } else {
+          throw new Error(`Unsupported scope "${scope}". Expected today, date, locked, or default.`)
+        }
+        if (typeof args.note === 'string' && args.note.trim()) override.note = args.note.trim().slice(0, 120)
+
+        if (botId) {
+          cfg.bots[botId] = { ...(cfg.bots[botId] || {}), override }
+        } else {
+          cfg.override = override
+        }
+      }
     } else {
-      cfg.override = override
+      scope = 'worktree'
     }
+
     saveConfig(cfg, configPath)
     const resolved = resolveEffective(cfg, botId, false, today)
-    return { ok: true, scope, bot: botId, effective: resolved.spec, flags: formatFlags(resolved.spec), source: resolved.source }
+    const wt = resolveWorktree(cfg, botId)
+    return {
+      ok: true,
+      scope,
+      bot: botId,
+      effective: resolved.spec,
+      flags: formatFlags(resolved.spec),
+      worktree: wt.policy,
+      worktreeSource: wt.source,
+      worktreeFlag: formatWorktreeFlag(wt.policy),
+      source: resolved.source
+    }
   }
 
   if (name === 'clear_worker_model_override') {
@@ -379,7 +456,7 @@ function executeMcpTool(name, rawArgs) {
       for (const [key, entry] of Object.entries(cfg.bots || {})) {
         if (!entry || typeof entry !== 'object') continue
         delete entry.override
-        if (!entry.default && !entry.fallback) delete cfg.bots[key]
+        if (!entry.default && !entry.fallback && !entry.worktree) delete cfg.bots[key]
       }
       saveConfig(cfg, configPath)
       return { ok: true, cleared: 'all' }
@@ -390,7 +467,7 @@ function executeMcpTool(name, rawArgs) {
       if (entry && typeof entry === 'object') {
         delete entry.override
         if (args.clearDefault === true) delete entry.default
-        if (!entry.default && !entry.override && !entry.fallback) delete cfg.bots[botId]
+        if (!entry.default && !entry.override && !entry.fallback && !entry.worktree) delete cfg.bots[botId]
       }
       saveConfig(cfg, configPath)
       return { ok: true, cleared: 'bot', bot: botId }
@@ -493,7 +570,15 @@ function parseCliFlags(argv) {
     const token = argv[i]
     if (token === '--bot' || token === '--expires' || token === '--note') {
       opts[token.slice(2)] = argv[++i] ?? ''
-    } else if (token === '--fallback' || token === '--json' || token === '--today' || token === '--default' || token === '--all' || token === '--keep-override') {
+    } else if (
+      token === '--fallback' ||
+      token === '--json' ||
+      token === '--today' ||
+      token === '--default' ||
+      token === '--all' ||
+      token === '--keep-override' ||
+      token === '--with-worktree'
+    ) {
       opts[token.slice(2)] = true
     } else if (token.startsWith('--bot=')) {
       opts.bot = token.slice(6)
@@ -542,7 +627,9 @@ export function runCli(argv) {
         `worker-model ${MCP_VERSION} — Orca Bot sub-worker model resolver & switcher`,
         '',
         'Usage:',
-        '  worker-model flags [--bot <key|name>] [--fallback]',
+        '  worker-model flags [--bot <key|name>] [--fallback] [--with-worktree]',
+        '  worker-model worktree [--bot <key|name>]',
+        '  worker-model worktree set <auto|new-child|new-top-level|inherit> [--bot <key>]',
         '  worker-model show [--json]',
         '  worker-model use <preset|agent [model] [effort]> [--bot <key>] [--today | --expires YYYY-MM-DD] [--note <text>]',
         '  worker-model default <preset|agent [model] [effort]> [--bot <key>] [--keep-override]',
@@ -559,16 +646,68 @@ export function runCli(argv) {
   if (cmd === 'flags') {
     const botId = resolveBotId(opts.bot)
     const { spec } = resolveEffective(cfg, botId, opts.fallback === true, today)
-    process.stdout.write(`${formatFlags(spec)}\n`)
+    let out = formatFlags(spec)
+    if (opts['with-worktree']) {
+      const wtFlag = formatWorktreeFlag(resolveWorktree(cfg, botId).policy)
+      if (wtFlag) out = `${out} ${wtFlag}`
+    }
+    process.stdout.write(`${out}\n`)
+    return 0
+  }
+
+  if (cmd === 'worktree') {
+    if (positionals[0] === 'set') {
+      const rawPolicy = (positionals[1] || '').trim()
+      if (rawPolicy === 'inherit') {
+        if (!opts.bot) throw new Error('worktree set inherit requires --bot <key>.')
+        const botId = resolveBotId(opts.bot)
+        const entry = cfg.bots?.[botId]
+        if (entry && typeof entry === 'object') {
+          delete entry.worktree
+          if (!entry.default && !entry.override && !entry.fallback) delete cfg.bots[botId]
+        }
+        saveConfig(cfg, configPath)
+        process.stdout.write(`Cleared worktree policy override for bot [${botId}]; now follows global.\n`)
+        return 0
+      }
+      const policy = parseWorktreePolicy(rawPolicy)
+      if (!policy) throw new Error('Invalid worktree policy. Expected: auto, new-child, new-top-level, or inherit.')
+      if (opts.bot) {
+        const botId = resolveBotId(opts.bot)
+        cfg.bots[botId] = { ...(cfg.bots[botId] || {}), worktree: policy }
+        saveConfig(cfg, configPath)
+        process.stdout.write(`Updated worktree policy for bot [${botId}]: ${policy}\n`)
+      } else {
+        cfg.worktree = policy
+        saveConfig(cfg, configPath)
+        process.stdout.write(`Updated global worktree policy: ${policy}\n`)
+      }
+      return 0
+    }
+    const botId = resolveBotId(opts.bot)
+    const wtFlag = formatWorktreeFlag(resolveWorktree(cfg, botId).policy)
+    if (wtFlag) process.stdout.write(`${wtFlag}\n`)
     return 0
   }
 
   if (cmd === 'show') {
     const bots = discoverLocalBots().map((b) => {
       const { spec, source } = resolveEffective(cfg, b.id, false, today)
-      return { id: b.id, name: b.name, botAgent: b.botAgent, effective: spec, source, flags: formatFlags(spec) }
+      const wt = resolveWorktree(cfg, b.id)
+      return {
+        id: b.id,
+        name: b.name,
+        botAgent: b.botAgent,
+        effective: spec,
+        source,
+        flags: formatFlags(spec),
+        worktree: wt.policy,
+        worktreeSource: wt.source,
+        worktreeFlag: formatWorktreeFlag(wt.policy)
+      }
     })
     const global = resolveEffective(cfg, null, false, today)
+    const globalWt = resolveWorktree(cfg, null)
     if (opts.json) {
       process.stdout.write(
         `${JSON.stringify(
@@ -579,6 +718,8 @@ export function runCli(argv) {
               effective: global.spec,
               source: global.source,
               flags: formatFlags(global.spec),
+              worktree: globalWt.policy,
+              worktreeFlag: formatWorktreeFlag(globalWt.policy),
               default: cfg.default,
               override: cfg.override,
               fallback: cfg.fallback
@@ -600,9 +741,10 @@ export function runCli(argv) {
     if (cfg.override) {
       lines.push(`Override: ${formatSpecLabel(cfg.override)} (${isOverrideActive(cfg.override, today) ? 'active' : 'expired'})`)
     }
-    lines.push(`Fallback: ${formatSpecLabel(cfg.fallback)}`, '', 'Bots:')
+    lines.push(`Fallback: ${formatSpecLabel(cfg.fallback)}`, `Worktree: ${globalWt.policy}`, '', 'Bots:')
     for (const row of bots) {
-      lines.push(`  - ${row.id.padEnd(10)} ${row.name.padEnd(12)} -> ${formatSpecLabel(row.effective)} [${row.source}]`)
+      const wtSuffix = row.worktreeSource === 'bot' ? ` · worktree=${row.worktree}` : ''
+      lines.push(`  - ${row.id.padEnd(10)} ${row.name.padEnd(12)} -> ${formatSpecLabel(row.effective)} [${row.source}]${wtSuffix}`)
     }
     process.stdout.write(`${lines.join('\n')}\n`)
     return 0
@@ -663,7 +805,7 @@ export function runCli(argv) {
       for (const [k, entry] of Object.entries(cfg.bots || {})) {
         if (!entry || typeof entry !== 'object') continue
         delete entry.override
-        if (!entry.default && !entry.fallback) delete cfg.bots[k]
+        if (!entry.default && !entry.fallback && !entry.worktree) delete cfg.bots[k]
       }
       saveConfig(cfg, configPath)
       process.stdout.write('Cleared global and all bot overrides.\n')
@@ -675,7 +817,7 @@ export function runCli(argv) {
       if (entry && typeof entry === 'object') {
         delete entry.override
         if (opts.default) delete entry.default
-        if (!entry.default && !entry.override && !entry.fallback) delete cfg.bots[botId]
+        if (!entry.default && !entry.override && !entry.fallback && !entry.worktree) delete cfg.bots[botId]
       }
       saveConfig(cfg, configPath)
       process.stdout.write(`Cleared ${opts.default ? 'override and default' : 'override'} for bot [${botId}].\n`)

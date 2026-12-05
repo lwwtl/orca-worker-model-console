@@ -4,10 +4,12 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   applyConfigAction,
   formatFlags,
+  formatWorktreeFlag,
   getConfigPath,
   isOverrideActive,
   loadConfig,
   resolveEffectiveForBot,
+  resolveWorktreeForBot,
   saveConfig,
   shortModelLabel,
   todayIso
@@ -149,6 +151,7 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
 
   const botViews: DiscoveredBotView[] = rawBots.map((bot) => {
     const resolved = resolveEffectiveForBot(config, bot.key, today)
+    const resolvedWt = resolveWorktreeForBot(config, bot.key)
     const botCfg = config.bots[bot.key]
     return {
       ...bot,
@@ -157,7 +160,10 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
       flags: formatFlags(resolved.spec),
       botDefault: botCfg?.default ?? null,
       botOverride: botCfg?.override ?? null,
-      botOverrideActive: isOverrideActive(botCfg?.override, today)
+      botOverrideActive: isOverrideActive(botCfg?.override, today),
+      worktree: resolvedWt.policy,
+      worktreeSource: resolvedWt.source,
+      botWorktree: botCfg?.worktree ?? null
     }
   })
 
@@ -176,6 +182,8 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
     globalSource,
     globalFlags: formatFlags(globalEffective),
     globalOverrideActive,
+    globalWorktree: config.worktree,
+    globalWorktreeFlag: formatWorktreeFlag(config.worktree),
     fallbackFlags: formatFlags(config.fallback),
     bots: botViews,
     agents,
