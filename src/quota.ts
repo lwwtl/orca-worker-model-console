@@ -323,9 +323,22 @@ export function parseManagedAccounts(result: unknown): ProviderAccountsState {
   return out
 }
 
-export async function fetchCodexQuotaAndAccounts(): Promise<{
+const FETCHING_STATUSES = new Set(['fetching', 'loading', 'pending'])
+
+export function isCodexRateLimitFetching(result: unknown): boolean {
+  const rateLimits = (result as { rateLimits?: Record<string, unknown> } | null)?.rateLimits
+  const codex = rateLimits?.codex as { status?: unknown } | undefined
+  return typeof codex?.status === 'string' && FETCHING_STATUSES.has(codex.status)
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+export async function fetchCodexQuotaAndAccounts(opts: { maxAttempts?: number } = {}): Promise<{
   codex: QuotaProviderState
   accounts: ProviderAccountsState
+  fetching: boolean
 }> {
   const base: QuotaProviderState = {
     id: 'codex',
@@ -336,27 +349,57 @@ export async function fetchCodexQuotaAndAccounts(): Promise<{
     updatedAt: Date.now(),
     pools: []
   }
-  try {
-    const { stdout } = await execFileAsync(resolveOrcaBin(), ['account', 'list', '--json'], {
-      timeout: ORCA_TIMEOUT_MS,
-      maxBuffer: 4 * 1024 * 1024
-    })
-    const parsed = JSON.parse(stdout) as { ok?: unknown; result?: unknown; error?: { message?: unknown } }
-    if (parsed.ok !== true) {
-      throw new Error(typeof parsed.error?.message === 'string' ? parsed.error.message : 'orca account list failed')
-    }
-    const accounts = parseManagedAccounts(parsed.result)
+  const maxAttempts = Math.max(1, opts.maxAttempts ?? 2)
+  let lastAccounts: ProviderAccountsState = {}
+
+  for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      const codex = parseCodexRateLimits(parsed.result)
-      return { codex: { ...base, ...codex, updatedAt: codex.updatedAt ?? base.updatedAt }, accounts }
+      const { stdout } = await execFileAsync(resolveOrcaBin(), ['account', 'list', '--json'], {
+        timeout: ORCA_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024
+      })
+      const parsed = JSON.parse(stdout) as { ok?: unknown; result?: unknown; error?: { message?: unknown } }
+      if (parsed.ok !== true) {
+        throw new Error(typeof parsed.error?.message === 'string' ? parsed.error.message : 'orca account list failed')
+      }
+      lastAccounts = parseManagedAccounts(parsed.result)
+      if (isCodexRateLimitFetching(parsed.result)) {
+        if (attempt + 1 < maxAttempts) {
+          await sleep(1200)
+          continue
+        }
+        return {
+          codex: { ...base, status: 'pending', error: null, updatedAt: null },
+          accounts: lastAccounts,
+          fetching: true
+        }
+      }
+      try {
+        const codex = parseCodexRateLimits(parsed.result)
+        return {
+          codex: { ...base, ...codex, updatedAt: codex.updatedAt ?? base.updatedAt },
+          accounts: lastAccounts,
+          fetching: false
+        }
+      } catch (err) {
+        return { codex: { ...base, status: 'error', error: errorText(err) }, accounts: lastAccounts, fetching: false }
+      }
     } catch (err) {
-      return { codex: { ...base, status: 'error', error: errorText(err) }, accounts }
+      if (isCommandNotFound(err)) {
+        return {
+          codex: { ...base, status: 'unavailable', error: 'orca_not_installed', updatedAt: null },
+          accounts: {},
+          fetching: false
+        }
+      }
+      return { codex: { ...base, status: 'error', error: errorText(err) }, accounts: lastAccounts, fetching: false }
     }
-  } catch (err) {
-    if (isCommandNotFound(err)) {
-      return { codex: { ...base, status: 'unavailable', error: 'orca_not_installed', updatedAt: null }, accounts: {} }
-    }
-    return { codex: { ...base, status: 'error', error: errorText(err) }, accounts: {} }
+  }
+
+  return {
+    codex: { ...base, status: 'pending', error: null, updatedAt: null },
+    accounts: lastAccounts,
+    fetching: true
   }
 }
 

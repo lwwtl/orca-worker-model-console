@@ -297,12 +297,28 @@ function refreshQuota(orca: OrcaWorkerApi): Promise<void> {
       accountsState = codexRes.accounts
       quotaState = { refreshing: false, providers }
       await publish(orca)
+      if (codexRes.fetching) {
+        void settleCodexFetching(orca)
+      }
     })
     .finally(() => {
       quotaInFlight = null
       if (quotaState.refreshing) quotaState = { ...quotaState, refreshing: false }
     })
   return quotaInFlight
+}
+
+function settleCodexFetching(orca: OrcaWorkerApi): Promise<void> {
+  return fetchCodexQuotaAndAccounts({ maxAttempts: 6 })
+    .then(async (settled) => {
+      accountsState = settled.accounts
+      quotaState = {
+        ...quotaState,
+        providers: quotaState.providers.map((p) => (p.id === 'codex' ? settled.codex : p))
+      }
+      await publish(orca)
+    })
+    .catch((err) => orca.log(`Codex 额度补刷失败: ${String(err)}`))
 }
 
 const WINDOW_SHORT: Record<Locale, Record<QuotaWindowKind, string>> = {
@@ -580,14 +596,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!account) throw invalidParams('缺少账号标识')
     await selectOrcaAccount(input.agent, account)
     orca.log(`已将 ${input.agent} 切换为账号 ${account}`)
-    // 立刻拉取最新账号与 Codex 额度，再触发全量额度刷新（如 Antigravity 切换后同步新账号额度）
-    const latest = await fetchCodexQuotaAndAccounts()
-    accountsState = latest.accounts
+    // 先把最新账号列表与正在刷新的状态立即推给面板，再等待 Orca 后台拉取新账号额度并推送
+    const immediate = await fetchCodexQuotaAndAccounts({ maxAttempts: 1 })
+    accountsState = immediate.accounts
     quotaState = {
       ...quotaState,
-      providers: quotaState.providers.map((p) => (p.id === 'codex' ? latest.codex : p))
+      providers: quotaState.providers.map((p) => (p.id === 'codex' ? immediate.codex : p))
     }
-    if (input.agent === 'antigravity') {
+    if (input.agent === 'codex' && immediate.fetching) {
+      void settleCodexFetching(orca)
+    } else if (input.agent === 'antigravity') {
       void refreshQuota(orca)
     }
     return publish(orca)

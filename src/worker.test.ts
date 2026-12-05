@@ -12,7 +12,7 @@ import {
   poolHeadline,
   poolRemainingPercent
 } from './protocol.ts'
-import { parseAgyUsage, parseCodexRateLimits, parseManagedAccounts, parseRelayUsage } from './quota.ts'
+import { isCodexRateLimitFetching, parseAgyUsage, parseCodexRateLimits, parseManagedAccounts, parseRelayUsage } from './quota.ts'
 import {
   addGroupItem,
   createModelGroup,
@@ -689,6 +689,8 @@ test('global and per-bot worktree placement policy across config, worker, MCP, a
     assert.equal(parsedAccounts.codex?.[1].remainingPercent, 75)
     assert.equal(parsedAccounts.antigravity?.length, 2)
     assert.equal(parsedAccounts.antigravity?.[1].active, true)
+    assert.equal(isCodexRateLimitFetching({ rateLimits: { codex: { status: 'fetching' } } }), true)
+    assert.equal(isCodexRateLimitFetching({ rateLimits: { codex: { status: 'ok' } } }), false)
 
     await worker.deactivate()
   })
