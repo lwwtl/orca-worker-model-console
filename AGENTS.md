@@ -1,4 +1,4 @@
-# orca-worker-model
+# orca-worker-model-console
 
 Orca `trusted-worker` + HTML 面板插件：可视化管理 `~/.orca/worker-model.json`，内置零依赖 MCP Server、内嵌兼容 CLI、Skill/SOUL 托管接入与中英双语界面。
 
@@ -20,3 +20,7 @@ Orca `trusted-worker` + HTML 面板插件：可视化管理 `~/.orca/worker-mode
 - 零外部 npm 运行时依赖，无构建步骤，直接使用 Node 内置模块与 Orca 宿主 API。
 - 不修改 `.orca/`（由 `orca plugin types` 生成）。
 - 验证命令：`orca plugin validate . --json`、`orca plugin test . --json`、`orca plugin check . --json`。
+
+## 本地开发热重载与发版节奏
+- **本地迭代不提前升版本**：在本地多轮调试、UI 打磨或修小 Bug 期间，**保持 `orca-plugin.json` 的 `version` 不变**，并在同一已授权的开发目录中运行 `orca plugin dev reload <dir>`，确保 Orca 维持 `already-approved` 自动热重载，避免每次改动都触发重新授权启用。
+- **统一验收后再发版**：待用户本地验证通过、明确同意发布新版本时，再统一递增 `orca-plugin.json` 与 `src/mcp.mjs` 的 `version`、更新 `CHANGELOG.md`，并推送新 Git Tag / GitHub Release。
