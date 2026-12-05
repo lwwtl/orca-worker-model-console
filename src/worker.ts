@@ -81,6 +81,9 @@ let relayView: RelayConfigView = { url: null, hasKey: false }
 let quotaState: QuotaState = { refreshing: false, providers: pendingProviders(false) }
 let accountsState: ProviderAccountsState = {}
 let quotaInFlight: Promise<void> | null = null
+let agyRefreshSeq = 0
+let agyInFlightCount = 0
+let codexRefreshSeq = 0
 let quotaTimer: ReturnType<typeof setInterval> | null = null
 let localePref: LocalePref = 'auto'
 let detectedLocale: Locale = detectSystemLocale()
@@ -283,34 +286,83 @@ async function fetchRelay(orca: OrcaWorkerApi): Promise<QuotaProviderState> {
   return fetchRelayQuota(relayView.url, key)
 }
 
+function isAnyQuotaRefreshing(): boolean {
+  return Boolean(quotaInFlight) || agyInFlightCount > 0
+}
+
 /** 并行拉取 Antigravity、Codex（含多账号状态）与中转站额度；进行中的刷新会被复用，不重复起进程。 */
 function refreshQuota(orca: OrcaWorkerApi): Promise<void> {
   if (quotaInFlight) return quotaInFlight
+  const agySeq = agyRefreshSeq
+  const codexSeq = codexRefreshSeq
   quotaState = { ...quotaState, refreshing: true }
   void publish(orca).catch((err) => orca.log(`额度刷新状态推送失败: ${String(err)}`))
   quotaInFlight = Promise.all([fetchAntigravityQuota(), fetchCodexQuotaAndAccounts(), fetchRelay(orca)])
     .then(async ([agy, codexRes, relay]) => {
-      const providers = [agy, codexRes.codex, relay]
+      const curAgy = quotaState.providers.find((p) => p.id === 'antigravity')
+      const curCodex = quotaState.providers.find((p) => p.id === 'codex')
+      const nextAgy = agySeq === agyRefreshSeq ? agy : (curAgy ?? agy)
+      const nextCodex = codexSeq === codexRefreshSeq ? codexRes.codex : (curCodex ?? codexRes.codex)
+      const providers = [nextAgy, nextCodex, relay]
       for (const p of providers) {
         if (p.status === 'error') orca.log(`${p.name} 额度获取失败: ${p.error ?? '未知错误'}`)
       }
-      accountsState = codexRes.accounts
-      quotaState = { refreshing: false, providers }
+      if (codexSeq === codexRefreshSeq) {
+        accountsState = codexRes.accounts
+      }
+      quotaState = { refreshing: agyInFlightCount > 0, providers }
       await publish(orca)
-      if (codexRes.fetching) {
-        void settleCodexFetching(orca)
+      if (codexSeq === codexRefreshSeq && codexRes.fetching) {
+        void settleCodexFetching(orca, codexSeq)
       }
     })
     .finally(() => {
       quotaInFlight = null
-      if (quotaState.refreshing) quotaState = { ...quotaState, refreshing: false }
+      const nextRefreshing = isAnyQuotaRefreshing()
+      if (quotaState.refreshing !== nextRefreshing) {
+        quotaState = { ...quotaState, refreshing: nextRefreshing }
+      }
     })
   return quotaInFlight
 }
 
-function settleCodexFetching(orca: OrcaWorkerApi): Promise<void> {
+/** 切换 Antigravity 账号后强制单池刷新（绕过旧 quotaInFlight，防止旧账号额度覆盖新账号）。 */
+function refreshAntigravityAfterSwitch(orca: OrcaWorkerApi): Promise<void> {
+  const seq = ++agyRefreshSeq
+  agyInFlightCount += 1
+  quotaState = {
+    refreshing: true,
+    providers: quotaState.providers.map((p) =>
+      p.id === 'antigravity' ? { ...p, status: 'pending', error: null, pools: [] } : p
+    )
+  }
+  return new Promise<void>((resolve) => setTimeout(resolve, 350))
+    .then(() => (seq === agyRefreshSeq ? fetchAntigravityQuota() : null))
+    .then(async (agy) => {
+      if (!agy || seq !== agyRefreshSeq) return
+      if (agy.status === 'error') orca.log(`${agy.name} 额度获取失败: ${agy.error ?? '未知错误'}`)
+      else orca.log(`已刷新切换后的 Antigravity 额度（${agy.pools.length} 个额度池）`)
+      quotaState = {
+        refreshing: Boolean(quotaInFlight) || agyInFlightCount > 1,
+        providers: quotaState.providers.map((p) => (p.id === 'antigravity' ? agy : p))
+      }
+      await publish(orca)
+    })
+    .catch((err) => orca.log(`Antigravity 切号后刷新额度失败: ${String(err)}`))
+    .finally(() => {
+      agyInFlightCount = Math.max(0, agyInFlightCount - 1)
+      const nextRefreshing = isAnyQuotaRefreshing()
+      if (quotaState.refreshing !== nextRefreshing) {
+        quotaState = { ...quotaState, refreshing: nextRefreshing }
+        void publish(orca).catch(() => {})
+      }
+    })
+}
+
+function settleCodexFetching(orca: OrcaWorkerApi, expectedSeq = codexRefreshSeq): Promise<void> {
   return fetchCodexQuotaAndAccounts({ maxAttempts: 6 })
     .then(async (settled) => {
+      if (expectedSeq !== codexRefreshSeq) return
       accountsState = settled.accounts
       quotaState = {
         ...quotaState,
@@ -426,6 +478,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   relayView = { url: null, hasKey: false }
   quotaState = { refreshing: false, providers: pendingProviders(false) }
   accountsState = {}
+  agyRefreshSeq = 0
+  agyInFlightCount = 0
+  codexRefreshSeq = 0
   localePref = 'auto'
   detectedLocale = detectSystemLocale()
   pluginVersion = getPluginVersion()
@@ -596,17 +651,20 @@ export default function activate(orca: OrcaWorkerApi): void {
     if (!account) throw invalidParams('缺少账号标识')
     await selectOrcaAccount(input.agent, account)
     orca.log(`已将 ${input.agent} 切换为账号 ${account}`)
-    // 先把最新账号列表与正在刷新的状态立即推给面板，再等待 Orca 后台拉取新账号额度并推送
+    const seqCodex = ++codexRefreshSeq
+    // 先把最新账号列表与正在刷新的状态立即推给面板，再等待后台拉取新账号额度并推送
     const immediate = await fetchCodexQuotaAndAccounts({ maxAttempts: 1 })
-    accountsState = immediate.accounts
-    quotaState = {
-      ...quotaState,
-      providers: quotaState.providers.map((p) => (p.id === 'codex' ? immediate.codex : p))
+    if (seqCodex === codexRefreshSeq) {
+      accountsState = immediate.accounts
+      quotaState = {
+        ...quotaState,
+        providers: quotaState.providers.map((p) => (p.id === 'codex' ? immediate.codex : p))
+      }
     }
     if (input.agent === 'codex' && immediate.fetching) {
-      void settleCodexFetching(orca)
+      void settleCodexFetching(orca, seqCodex)
     } else if (input.agent === 'antigravity') {
-      void refreshQuota(orca)
+      void refreshAntigravityAfterSwitch(orca)
     }
     return publish(orca)
   })
@@ -683,4 +741,7 @@ export function deactivate(): void {
   mcpRuntimeUpdated = false
   quotaState = { refreshing: false, providers: pendingProviders(false) }
   accountsState = {}
+  agyRefreshSeq = 0
+  agyInFlightCount = 0
+  codexRefreshSeq = 0
 }

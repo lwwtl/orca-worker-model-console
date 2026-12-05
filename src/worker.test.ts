@@ -504,7 +504,7 @@ test('version upgrade detection, update.ack, and integration.syncAll across Skil
 
     // First snapshot after upgrade from 1.0.0 detects version change and outdated managed assets
     const snap = await worker1.request('state.get')
-    assert.equal(snap.pluginVersion, '1.2.0')
+    assert.equal(snap.pluginVersion, '1.2.1')
     assert.equal(snap.updatedFromVersion, '1.0.0')
     assert.equal(snap.mcpRuntimeUpdated, true)
     assert.equal(snap.integration.skills.find((s) => s.id === 'agents')?.state, 'outdated')
@@ -515,7 +515,7 @@ test('version upgrade detection, update.ack, and integration.syncAll across Skil
     assert.equal(afterSync.updatedFromVersion, null)
     assert.equal(afterSync.integration.skills.find((s) => s.id === 'agents')?.state, 'current')
     assert.equal(afterSync.bots[0].soulStatus, 'managed')
-    assert.equal(host.data().storage['plugin.lastSeenVersion'], '1.2.0')
+    assert.equal(host.data().storage['plugin.lastSeenVersion'], '1.2.1')
     await worker1.deactivate()
 
     // Pure update.ack flow clears updatedFromVersion without mutating files
@@ -525,7 +525,7 @@ test('version upgrade detection, update.ack, and integration.syncAll across Skil
     assert.equal(snap2.updatedFromVersion, '0.9.0')
     const afterAck = await worker2.request('update.ack')
     assert.equal(afterAck.updatedFromVersion, null)
-    assert.equal(host2.data().storage['plugin.lastSeenVersion'], '1.2.0')
+    assert.equal(host2.data().storage['plugin.lastSeenVersion'], '1.2.1')
 
     await worker2.deactivate()
   })

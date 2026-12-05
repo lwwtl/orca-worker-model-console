@@ -2,6 +2,11 @@
 
 All notable changes to **Worker Model Console** are documented in this file.
 
+## [1.2.1] - 2026-12-05
+
+### Fixed
+- Fixed Antigravity (Gemini / Claude & GPT) quotas not automatically refreshing after switching accounts when a background quota poll was already in flight, and immediately clears stale Antigravity quota bars into a loading state with generation guards so stale responses never overwrite the newly selected account.
+
 ## [1.2.0] - 2026-12-05
 
 ### Added
