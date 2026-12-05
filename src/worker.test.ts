@@ -12,7 +12,7 @@ import {
   poolHeadline,
   poolRemainingPercent
 } from './protocol.ts'
-import { parseAgyUsage, parseCodexRateLimits, parseRelayUsage } from './quota.ts'
+import { parseAgyUsage, parseCodexRateLimits, parseManagedAccounts, parseRelayUsage } from './quota.ts'
 import {
   addGroupItem,
   createModelGroup,
@@ -564,14 +564,30 @@ test('global and per-bot worktree placement policy across config, worker, MCP, a
     const s3 = await worker.request('config.apply', { type: 'resetAllOverrides' })
     assert.equal(s3.bots[0].botWorktree, 'new-top-level')
 
-    // Managed v3 SOUL.md includes worktreeFlag rule
+    // Global keepOpen & setup policies plus per-bot overrides
+    const s3b = await worker.request('config.apply', { type: 'setGlobalKeepOpen', keepOpen: true })
+    assert.equal(s3b.globalKeepOpen, true)
+    assert.equal(s3b.globalKeepOpenFlag, '--keep-open')
+    assert.equal(s3b.bots[0].keepOpen, true)
+    assert.equal(s3b.bots[0].keepOpenSource, 'global')
+
+    const s3c = await worker.request('config.apply', { type: 'setGlobalSetup', setup: 'skip' })
+    assert.equal(s3c.globalSetup, 'skip')
+    assert.equal(s3c.globalSetupFlag, '--setup skip')
+
+    const s3d = await worker.request('config.apply', { type: 'setBotSetup', botKey: 'bot-1', setup: 'run' })
+    assert.equal(s3d.bots[0].setup, 'run')
+    assert.equal(s3d.bots[0].setupSource, 'bot')
+
+    // Managed v3 SOUL.md includes startFlags & reuseFlags rule
     const s4 = await worker.request('config.apply', { type: 'wireBotSoul', botKey: 'bot-1' })
     assert.equal(s4.bots[0].soulStatus, 'managed')
     const soulText = readFileSync(join(botDir, 'SOUL.md'), 'utf8')
-    assert.ok(soulText.includes('worktreeFlag'))
+    assert.ok(soulText.includes('startFlags'))
+    assert.ok(soulText.includes('reuseFlags'))
     assert.ok(soulText.includes('--worktree id:'))
 
-    // Verify synced mcp.mjs CLI & MCP resolution
+    // Verify synced mcp.mjs CLI & MCP resolution (new worktree vs reuse)
     const syncedMcp = join(orcaHome, 'worker-model', 'mcp.mjs')
     const wtGlobalOut = execFileSync('node', [syncedMcp, 'worktree'], {
       encoding: 'utf8',
@@ -585,16 +601,24 @@ test('global and per-bot worktree placement policy across config, worker, MCP, a
     }).trim()
     assert.equal(wtBotOut, '--worktree new-top-level')
 
-    const flagsWithWt = execFileSync('node', [syncedMcp, 'flags', '--bot', 'bot-1', '--with-worktree'], {
+    const flagsWithDispatch = execFileSync('node', [syncedMcp, 'flags', '--bot', 'bot-1', '--with-dispatch'], {
       encoding: 'utf8',
       env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
     }).trim()
-    assert.ok(flagsWithWt.endsWith('--worktree new-top-level'))
+    assert.ok(flagsWithDispatch.includes('--worktree new-top-level --keep-open --setup run'))
+
+    const flagsReuse = execFileSync('node', [syncedMcp, 'flags', '--bot', 'bot-1', '--with-dispatch', '--reuse'], {
+      encoding: 'utf8',
+      env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    }).trim()
+    assert.ok(flagsReuse.endsWith('--keep-open'))
+    assert.ok(!flagsReuse.includes('--worktree'))
+    assert.ok(!flagsReuse.includes('--setup'))
 
     const mcpReq = [
       { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } },
       { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot-1' } } },
-      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'set_worker_model', arguments: { bot: 'bot-1', worktree: 'inherit' } } },
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'set_worker_model', arguments: { bot: 'bot-1', worktree: 'inherit', keepOpen: false, setup: 'follow' } } },
       { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot-1' } } }
     ]
     const mcpOut = execFileSync('node', [syncedMcp, '--mcp'], {
@@ -606,14 +630,65 @@ test('global and per-bot worktree placement policy across config, worker, MCP, a
       .trim()
       .split('\n')
       .map((l) => JSON.parse(l) as { result?: { content?: Array<{ text: string }> } })
-    const r1 = JSON.parse(resps[1].result?.content?.[0]?.text ?? '{}') as { worktree: string; worktreeFlag: string; startFlags: string }
+    const r1 = JSON.parse(resps[1].result?.content?.[0]?.text ?? '{}') as {
+      worktree: string
+      worktreeFlag: string
+      keepOpenFlag: string
+      setupFlag: string
+      startFlags: string
+      reuseFlags: string
+    }
     assert.equal(r1.worktree, 'new-top-level')
     assert.equal(r1.worktreeFlag, '--worktree new-top-level')
-    assert.ok(r1.startFlags.endsWith('--worktree new-top-level'))
+    assert.equal(r1.keepOpenFlag, '--keep-open')
+    assert.equal(r1.setupFlag, '--setup run')
+    assert.ok(r1.startFlags.endsWith('--worktree new-top-level --keep-open --setup run'))
+    assert.ok(r1.reuseFlags.endsWith('--keep-open') && !r1.reuseFlags.includes('--setup'))
 
-    const r2 = JSON.parse(resps[3].result?.content?.[0]?.text ?? '{}') as { worktree: string; worktreeSource: string }
+    const r2 = JSON.parse(resps[3].result?.content?.[0]?.text ?? '{}') as {
+      worktree: string
+      worktreeSource: string
+      keepOpen: boolean
+      keepOpenSource: string
+      setup: string
+      setupSource: string
+    }
     assert.equal(r2.worktree, 'new-child')
     assert.equal(r2.worktreeSource, 'global')
+    assert.equal(r2.keepOpen, false)
+    assert.equal(r2.keepOpenSource, 'bot')
+    assert.equal(r2.setup, 'skip')
+    assert.equal(r2.setupSource, 'global')
+
+    // Multi-account parsing from `orca account list --json`
+    const parsedAccounts = parseManagedAccounts({
+      codex: {
+        accounts: [{ id: 'acc-1', email: 'work@example.com', workspaceLabel: 'Personal (Pro)' }],
+        activeAccountId: 'acc-1',
+        systemDefault: { hasAuth: true, email: 'home@example.com', workspaceLabel: 'Personal (Pro)' }
+      },
+      antigravity: {
+        accounts: [
+          { id: 'agy-1', email: 'alice@example.com', authMethod: 'consumer' },
+          { id: 'agy-2', email: 'bob@example.com', authMethod: 'consumer' }
+        ],
+        selectedAccountId: 'agy-2'
+      },
+      rateLimits: {
+        codex: { status: 'ok', planType: 'pro', weekly: { usedPercent: 10 } },
+        inactiveCodexAccounts: [
+          { accountId: 'codex-system-default', rateLimits: { status: 'ok', planType: 'pro', weekly: { usedPercent: 25 } } }
+        ]
+      }
+    })
+    assert.equal(parsedAccounts.codex?.length, 2)
+    assert.equal(parsedAccounts.codex?.[0].active, true)
+    assert.equal(parsedAccounts.codex?.[0].remainingPercent, 90)
+    assert.equal(parsedAccounts.codex?.[1].id, 'system')
+    assert.equal(parsedAccounts.codex?.[1].isSystem, true)
+    assert.equal(parsedAccounts.codex?.[1].remainingPercent, 75)
+    assert.equal(parsedAccounts.antigravity?.length, 2)
+    assert.equal(parsedAccounts.antigravity?.[1].active, true)
 
     await worker.deactivate()
   })

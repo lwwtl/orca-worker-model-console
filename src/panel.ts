@@ -32,6 +32,7 @@ import {
   QUOTA_INTERVAL_OPTIONS,
   QUOTA_POOLS,
   quotaPoolIdForSpec,
+  type AccountProviderId,
   type ConfigAction,
   type DashboardSnapshot,
   type DiscoveredAgent,
@@ -44,6 +45,7 @@ import {
   type QuotaPoolId,
   type QuotaProviderState,
   type QuotaWindow,
+  type SetupPolicy,
   type SkillTargetId,
   type WorktreePolicy
 } from './protocol.ts'
@@ -259,7 +261,9 @@ async function loadState(refresh: boolean): Promise<void> {
 }
 
 async function runAction(action: ConfigAction, successMessage: string): Promise<boolean> {
-  const ok = await call(() => orca.plugin.request('config.apply', action), successMessage)
+  // 剔除任何值为 undefined 的键，避免触发 Orca 宿主严格 JsonValue Schema 校验报 `input: Invalid input`
+  const payload = JSON.parse(JSON.stringify(action)) as ConfigAction
+  const ok = await call(() => orca.plugin.request('config.apply', payload), successMessage)
   if (ok && ui.snap) {
     seedDrafts(ui.snap)
     render()
@@ -481,13 +485,26 @@ function applyPicker(snap: DashboardSnapshot, picker: Picker): void {
     action =
       picker.mode === 'default'
         ? { type: 'setBotDefault', botKey: picker.botKey, spec }
-        : { type: 'setBotOverride', botKey: picker.botKey, spec, mode: picker.mode, expires, note }
+        : {
+            type: 'setBotOverride',
+            botKey: picker.botKey,
+            spec,
+            mode: picker.mode,
+            ...(expires ? { expires } : {}),
+            ...(note ? { note } : {})
+          }
   } else {
     targetLabel = d.allBots
     action =
       picker.mode === 'default'
         ? { type: 'setGlobalDefault', spec, clearOverride: true }
-        : { type: 'setGlobalOverride', spec, mode: picker.mode, expires, note }
+        : {
+            type: 'setGlobalOverride',
+            spec,
+            mode: picker.mode,
+            ...(expires ? { expires } : {}),
+            ...(note ? { note } : {})
+          }
   }
 
   void runAction(action, d.appliedNotice(targetLabel, picker.mode, label, expires)).then((ok) => {
@@ -519,7 +536,8 @@ const ICON = {
     '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 14.9 8.9 21.4 9.8 16.7 14.4 17.8 20.9 12 17.8 6.2 20.9 7.3 14.4 2.6 9.8 9.1 8.9 12 3"/></svg>',
   edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
   branch:
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M18 10.5c0 4-3 5-12 5"/></svg>'
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M18 10.5c0 4-3 5-12 5"/></svg>',
+  user: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="8" r="4"/><path d="M5 20a7 7 0 0 1 14 0"/></svg>'
 }
 
 // ───────────────────────── 小部件 ─────────────────────────
@@ -778,18 +796,34 @@ function mainCard(snap: DashboardSnapshot, d: Dict): string {
     ? `<div class="hero-quota"><b class="lvl-txt ${lvlClass(l === 'ok' ? 'ok' : l)}">${esc(headline)}</b><span>${esc(d.heroQuotaLabel(isMoneyOnly))}</span></div>`
     : ''
 
-  const botCustomWtCount = snap.bots.filter((b) => b.online && b.botWorktree !== null).length
-  const worktreeFoot = `<div class="main-foot" title="${esc(d.worktreeHeroTip(snap.globalWorktree))}">
-    <div class="row">
-      <span class="main-foot-lbl">${ICON.branch}${esc(d.worktreeShortLabel)}</span>
-      ${botCustomWtCount > 0 ? `<button type="button" class="tag line" data-act="jump-bots">${esc(d.worktreeBotCustomCount(botCustomWtCount))}</button>` : ''}
+  const botCustomDispatchCount = snap.bots.filter(
+    (b) => b.online && (b.botWorktree !== null || b.botKeepOpen !== null || b.botSetup !== null)
+  ).length
+  const dispatchFoot = `<div class="main-foot">
+    <div class="main-foot-row" title="${esc(d.worktreeHeroTip(snap.globalWorktree))}">
+      <div class="row">
+        <span class="main-foot-lbl">${ICON.branch}${esc(d.worktreeShortLabel)}</span>
+        ${botCustomDispatchCount > 0 ? `<button type="button" class="tag line" data-act="jump-bots">${esc(d.worktreeBotCustomCount(botCustomDispatchCount))}</button>` : ''}
+      </div>
+      <div class="seg-ctl compact" role="radiogroup" aria-label="${esc(d.worktreeLabel)}">${(['auto', 'new-child', 'new-top-level'] as const)
+        .map(
+          (p) =>
+            `<button type="button" role="radio" class="${snap.globalWorktree === p ? 'on' : ''}" data-act="global-worktree" data-value="${p}" aria-checked="${snap.globalWorktree === p}"${attrs({ disabled: ui.busy })}>${esc(d.worktreeOption(p, true))}</button>`
+        )
+        .join('')}</div>
     </div>
-    <div class="seg-ctl compact" role="radiogroup" aria-label="${esc(d.worktreeLabel)}">${(['auto', 'new-child', 'new-top-level'] as const)
-      .map(
-        (p) =>
-          `<button type="button" role="radio" class="${snap.globalWorktree === p ? 'on' : ''}" data-act="global-worktree" data-value="${p}" aria-checked="${snap.globalWorktree === p}"${attrs({ disabled: ui.busy })}>${esc(d.worktreeOption(p, true))}</button>`
-      )
-      .join('')}</div>
+    <div class="main-foot-row">
+      <button type="button" role="switch" class="pill-toggle ${snap.globalKeepOpen ? 'on' : ''}" data-act="global-keep-open" data-value="${snap.globalKeepOpen ? 'off' : 'on'}" aria-checked="${snap.globalKeepOpen}" title="${esc(d.keepOpenHeroTip(snap.globalKeepOpen))}"${attrs({ disabled: ui.busy })}><i></i>${esc(d.keepOpenShort)}</button>
+      <div class="row" title="${esc(d.setupHeroTip(snap.globalSetup))}">
+        <span class="main-foot-lbl">${esc(d.setupShort)}</span>
+        <div class="seg-ctl compact" role="radiogroup" aria-label="${esc(d.setupLabel)}">${(['inherit', 'run', 'skip'] as const)
+          .map(
+            (p) =>
+              `<button type="button" role="radio" class="${snap.globalSetup === p ? 'on' : ''}" data-act="global-setup" data-value="${p}" aria-checked="${snap.globalSetup === p}"${attrs({ disabled: ui.busy })}>${esc(d.setupOption(p, true))}</button>`
+          )
+          .join('')}</div>
+      </div>
+    </div>
   </div>`
 
   return `<section class="main enter ${snap.globalOverrideActive ? 'override' : ''}" data-key="main" style="--i:0">
@@ -808,7 +842,7 @@ function mainCard(snap: DashboardSnapshot, d: Dict): string {
           : ''
       }
     </div>
-    ${worktreeFoot}
+    ${dispatchFoot}
   </section>`
 }
 
@@ -1088,8 +1122,29 @@ function poolCard(snap: DashboardSnapshot, poolId: QuotaPoolId, index: number, t
     </div>`
   }
 
+  const accountProvider: AccountProviderId =
+    poolId === 'codex' ? 'codex' : poolId === 'relay' ? 'claude' : 'antigravity'
+  const poolAccounts = snap.accounts?.[accountProvider] ?? []
+  const accountBar =
+    poolAccounts.length >= 2
+      ? `<div class="acct-bar" role="group" aria-label="${esc(d.accountLabel)}">
+          <span class="acct-lbl">${ICON.user}${esc(d.accountLabel)}</span>
+          ${poolAccounts
+            .map((a) => {
+              const al = level(a.remainingPercent)
+              const pctHtml =
+                a.remainingPercent !== null
+                  ? `<span class="apct ${al === 'warn' || al === 'bad' ? lvlClass(al) : ''}">${Math.round(a.remainingPercent)}%</span>`
+                  : ''
+              return `<button type="button" class="acct-chip ${a.active ? 'on' : ''}" data-act="account-select" data-agent="${accountProvider}" data-account="${esc(a.id)}" data-label="${esc(a.label)}" title="${esc(d.accountSwitchTip(a.detail, a.remainingPercent, a.active))}"${attrs({ disabled: ui.busy || a.active })}>${a.active ? '<i class="adot"></i>' : ''}<span class="trunc">${esc(a.label)}</span>${a.isSystem ? `<span class="apct">${esc(d.accountSystemBadge)}</span>` : ''}${pctHtml}</button>`
+            })
+            .join('')}
+        </div>`
+      : ''
+
   return `<article class="pc enter ${cls}" data-key="pool-${poolId}" id="pool-card-${poolId}" style="--i:${index + 2}">
     ${head}
+    ${accountBar}
     ${poolBody(poolId, provider, pool, d)}
     ${chips}
     ${more}
@@ -1141,24 +1196,68 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
   const botWtTag = bot.botWorktree
     ? `<span class="tag line" title="${esc(d.worktreeBotStatus(bot.worktree, bot.worktreeSource))}">${ICON.branch}${esc(d.worktreeOption(bot.botWorktree, true))}</span>`
     : ''
+  const botKoTag =
+    bot.botKeepOpen !== null
+      ? `<span class="tag line" title="${esc(d.keepOpenBotStatus(bot.keepOpen, bot.keepOpenSource))}">${esc(bot.botKeepOpen ? d.keepOpenOn : d.keepOpenAuto)}</span>`
+      : ''
+  const botSetupTag = bot.botSetup
+    ? `<span class="tag line" title="${esc(d.setupBotStatus(bot.setup, bot.setupSource))}">${esc(`${d.setupShort}: ${d.setupOption(bot.botSetup, true)}`)}</span>`
+    : ''
 
   const wtChoice = bot.botWorktree ?? 'inherit'
-  const botWorktreeCtl = `<div class="stack tight" style="border-top:1px dashed color-mix(in srgb, var(--bd) 75%, transparent);padding-top:7px">
-    <span class="xs" style="color:var(--mut)">${esc(d.worktreeBotLabel)}</span>
-    <div class="seg-ctl" role="radiogroup" aria-label="${esc(d.worktreeBotLabel)}">${(
-      [
-        ['inherit', d.worktreeInherit],
-        ['auto', d.worktreeOption('auto', true)],
-        ['new-child', d.worktreeOption('new-child', true)],
-        ['new-top-level', d.worktreeOption('new-top-level', true)]
-      ] as const
-    )
-      .map(
-        ([v, label]) =>
-          `<button type="button" role="radio" class="${wtChoice === v ? 'on' : ''}" data-act="bot-worktree" data-bot="${esc(bot.key)}" data-value="${v}" aria-checked="${wtChoice === v}"${attrs({ disabled: ui.busy })}>${esc(label)}</button>`
+  const koChoice = bot.botKeepOpen === null ? 'inherit' : bot.botKeepOpen ? 'on' : 'off'
+  const setupChoice = bot.botSetup ?? 'follow'
+  const botDispatchCtl = `<div class="stack" style="border-top:1px dashed color-mix(in srgb, var(--bd) 75%, transparent);padding-top:8px">
+    <div class="stack tight">
+      <span class="xs" style="color:var(--mut)">${esc(d.worktreeBotLabel)}</span>
+      <div class="seg-ctl" role="radiogroup" aria-label="${esc(d.worktreeBotLabel)}">${(
+        [
+          ['inherit', d.worktreeInherit],
+          ['auto', d.worktreeOption('auto', true)],
+          ['new-child', d.worktreeOption('new-child', true)],
+          ['new-top-level', d.worktreeOption('new-top-level', true)]
+        ] as const
       )
-      .join('')}</div>
-    <span class="faint">${esc(d.worktreeBotStatus(bot.worktree, bot.worktreeSource))}</span>
+        .map(
+          ([v, label]) =>
+            `<button type="button" role="radio" class="${wtChoice === v ? 'on' : ''}" data-act="bot-worktree" data-bot="${esc(bot.key)}" data-value="${v}" aria-checked="${wtChoice === v}"${attrs({ disabled: ui.busy })}>${esc(label)}</button>`
+        )
+        .join('')}</div>
+      <span class="faint">${esc(d.worktreeBotStatus(bot.worktree, bot.worktreeSource))}</span>
+    </div>
+    <div class="stack tight">
+      <span class="xs" style="color:var(--mut)">${esc(d.keepOpenShort)}</span>
+      <div class="seg-ctl" role="radiogroup" aria-label="${esc(d.keepOpenShort)}">${(
+        [
+          ['inherit', d.worktreeInherit],
+          ['off', d.keepOpenAutoCompact],
+          ['on', d.keepOpenOnCompact]
+        ] as const
+      )
+        .map(
+          ([v, label]) =>
+            `<button type="button" role="radio" class="${koChoice === v ? 'on' : ''}" data-act="bot-keep-open" data-bot="${esc(bot.key)}" data-value="${v}" aria-checked="${koChoice === v}"${attrs({ disabled: ui.busy })}>${esc(label)}</button>`
+        )
+        .join('')}</div>
+      <span class="faint">${esc(d.keepOpenBotStatus(bot.keepOpen, bot.keepOpenSource))}</span>
+    </div>
+    <div class="stack tight">
+      <span class="xs" style="color:var(--mut)">${esc(d.setupBotLabel)}</span>
+      <div class="seg-ctl" role="radiogroup" aria-label="${esc(d.setupBotLabel)}">${(
+        [
+          ['follow', d.worktreeInherit],
+          ['inherit', d.setupOption('inherit', true)],
+          ['run', d.setupOption('run', true)],
+          ['skip', d.setupOption('skip', true)]
+        ] as const
+      )
+        .map(
+          ([v, label]) =>
+            `<button type="button" role="radio" class="${setupChoice === v ? 'on' : ''}" data-act="bot-setup" data-bot="${esc(bot.key)}" data-value="${v}" aria-checked="${setupChoice === v}"${attrs({ disabled: ui.busy })}>${esc(label)}</button>`
+        )
+        .join('')}</div>
+      <span class="faint">${esc(d.setupBotStatus(bot.setup, bot.setupSource))}</span>
+    </div>
   </div>`
 
   const editor =
@@ -1187,7 +1286,7 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
                 : ''
           }
           <div class="row end">${button(d.cancel, 'bot-cancel')}${button(d.apply, 'bot-apply', { cls: 'primary', icon: ICON.check, data: { bot: bot.key }, disabled: ui.busy || !ui.drafts.bot.agent.trim() })}</div>
-          ${botWorktreeCtl}
+          ${botDispatchCtl}
         </div>`
       : ''
 
@@ -1199,6 +1298,8 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
           ${bot.paused ? `<span class="tag line">${esc(d.statusPaused)}</span>` : !bot.online ? `<span class="tag line">${esc(d.statusOffline)}</span>` : ''}
           ${soulTag}
           ${botWtTag}
+          ${botKoTag}
+          ${botSetupTag}
         </div>
         <div class="spec ${hasModelCustom && !shadowed ? '' : 'neutral'}">${esc(specLine)}</div>
         ${shadowedLine}
@@ -1333,6 +1434,30 @@ function settingsModelsTab(snap: DashboardSnapshot, d: Dict): string {
         )
         .join('')}</div>
       <span class="faint">${esc(d.worktreeHint(snap.globalWorktree))}</span>
+    </div>
+    <div class="rule-row">
+      <div class="row between wrap">
+        <small class="xs">${esc(d.keepOpenLabel)}</small>
+        <span class="tag ${snap.globalKeepOpen ? 'acc-pill' : 'line'}">${esc(snap.globalKeepOpenFlag ?? d.keepOpenAuto)}</span>
+      </div>
+      <div class="seg-ctl" role="radiogroup" aria-label="${esc(d.keepOpenLabel)}">
+        <button type="button" role="radio" class="${!snap.globalKeepOpen ? 'on' : ''}" data-act="global-keep-open" data-value="off" aria-checked="${!snap.globalKeepOpen}"${attrs({ disabled: busy })}>${esc(d.keepOpenAuto)}</button>
+        <button type="button" role="radio" class="${snap.globalKeepOpen ? 'on' : ''}" data-act="global-keep-open" data-value="on" aria-checked="${snap.globalKeepOpen}"${attrs({ disabled: busy })}>${esc(d.keepOpenOn)}</button>
+      </div>
+      <span class="faint">${esc(d.keepOpenHint(snap.globalKeepOpen))}</span>
+    </div>
+    <div class="rule-row">
+      <div class="row between wrap">
+        <small class="xs">${esc(d.setupLabel)}</small>
+        <span class="tag ${snap.globalSetup === 'inherit' ? 'line' : 'acc-pill'}">${esc(snap.globalSetupFlag ?? d.setupOption('inherit'))}</span>
+      </div>
+      <div class="seg-ctl" role="radiogroup" aria-label="${esc(d.setupLabel)}">${(['inherit', 'run', 'skip'] as const)
+        .map(
+          (p) =>
+            `<button type="button" role="radio" class="${snap.globalSetup === p ? 'on' : ''}" data-act="global-setup" data-value="${p}" aria-checked="${snap.globalSetup === p}"${attrs({ disabled: busy })}>${esc(d.setupOption(p))}</button>`
+        )
+        .join('')}</div>
+      <span class="faint">${esc(d.setupHint(snap.globalSetup))}</span>
     </div>
   </div>`
 
@@ -1641,7 +1766,7 @@ function settingsAppearanceTab(snap: DashboardSnapshot, d: Dict): string {
       <dt>${esc(d.activeFlagsLabel)}</dt>
       <dd><code>${esc(snap.globalFlags)}</code></dd>
       <dt>${esc(d.worktreeEnvLabel)}</dt>
-      <dd><code>${esc(snap.globalWorktreeFlag ?? d.worktreeOption('auto'))}</code></dd>
+      <dd><code>${esc([snap.globalWorktreeFlag, snap.globalKeepOpenFlag, snap.globalSetupFlag].filter(Boolean).join(' ') || d.dispatchDefaultShort)}</code></dd>
       ${snap.agents.map((a) => `<dt>${esc(a.name)}</dt><dd>${esc(d.agentModelsCount(a.models.length))}</dd>`).join('')}
     </dl>
     ${snap.discoveryWarnings.map((w) => `<div class="xs" style="color:var(--warn-fg)">${esc(d.warningText(w))}</div>`).join('')}
@@ -2099,7 +2224,14 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
     const action: ConfigAction =
       mode === 'default'
         ? { type: 'setBotDefault', botKey: bot.key, spec }
-        : { type: 'setBotOverride', botKey: bot.key, spec, mode, expires, note }
+        : {
+            type: 'setBotOverride',
+            botKey: bot.key,
+            spec,
+            mode,
+            ...(expires ? { expires } : {}),
+            ...(note ? { note } : {})
+          }
     void runAction(action, d.botUpdatedNotice(bot.name)).then((ok) => {
       if (!ok) return
       ui.editingBot = null
@@ -2111,6 +2243,23 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
     if (val !== 'auto' && val !== 'new-child' && val !== 'new-top-level') return
     void runAction({ type: 'setGlobalWorktree', worktree: val }, dict().savedGlobalWorktreeNotice(val))
   },
+  'global-keep-open': (el) => {
+    const on = el.dataset.value === 'on'
+    void runAction({ type: 'setGlobalKeepOpen', keepOpen: on }, dict().savedGlobalKeepOpenNotice(on))
+  },
+  'global-setup': (el) => {
+    const val = el.dataset.value
+    if (val !== 'inherit' && val !== 'run' && val !== 'skip') return
+    void runAction({ type: 'setGlobalSetup', setup: val }, dict().savedGlobalSetupNotice(val))
+  },
+  'account-select': (el) => {
+    const agent = el.dataset.agent as AccountProviderId
+    const account = el.dataset.account ?? ''
+    const label = el.dataset.label || account
+    if ((agent !== 'codex' && agent !== 'claude' && agent !== 'antigravity') || !account) return
+    const providerName = agent === 'codex' ? 'Codex' : agent === 'claude' ? 'Claude' : 'Antigravity'
+    void call(() => orca.plugin.request('account.select', { agent, account }), dict().accountSwitchedNotice(providerName, label))
+  },
   'bot-worktree': (el, snap) => {
     const bot = snap?.bots.find((b) => b.key === el.dataset.bot)
     if (!bot) return
@@ -2119,6 +2268,23 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
       val === 'inherit' ? null : val === 'auto' || val === 'new-child' || val === 'new-top-level' ? val : null
     if (val !== 'inherit' && next === null) return
     void runAction({ type: 'setBotWorktree', botKey: bot.key, worktree: next }, dict().savedBotWorktreeNotice(bot.name, next))
+  },
+  'bot-keep-open': (el, snap) => {
+    const bot = snap?.bots.find((b) => b.key === el.dataset.bot)
+    if (!bot) return
+    const val = el.dataset.value
+    const next: boolean | null = val === 'inherit' ? null : val === 'on' ? true : val === 'off' ? false : null
+    if (val !== 'inherit' && next === null) return
+    void runAction({ type: 'setBotKeepOpen', botKey: bot.key, keepOpen: next }, dict().savedBotKeepOpenNotice(bot.name, next))
+  },
+  'bot-setup': (el, snap) => {
+    const bot = snap?.bots.find((b) => b.key === el.dataset.bot)
+    if (!bot) return
+    const val = el.dataset.value
+    const next: SetupPolicy | null =
+      val === 'follow' ? null : val === 'inherit' || val === 'run' || val === 'skip' ? val : null
+    if (val !== 'follow' && next === null) return
+    void runAction({ type: 'setBotSetup', botKey: bot.key, setup: next }, dict().savedBotSetupNotice(bot.name, next))
   },
   'bot-clear': (el, snap) => {
     const bot = snap?.bots.find((b) => b.key === el.dataset.bot)
@@ -2130,6 +2296,10 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
       void runAction({ type: 'setBotDefault', botKey: bot.key, spec: null }, d.botClearedDefaultNotice(bot.name))
     } else if (bot.botWorktree) {
       void runAction({ type: 'setBotWorktree', botKey: bot.key, worktree: null }, d.botClearedWorktreeNotice(bot.name))
+    } else if (bot.botKeepOpen !== null) {
+      void runAction({ type: 'setBotKeepOpen', botKey: bot.key, keepOpen: null }, d.savedBotKeepOpenNotice(bot.name, null))
+    } else if (bot.botSetup) {
+      void runAction({ type: 'setBotSetup', botKey: bot.key, setup: null }, d.savedBotSetupNotice(bot.name, null))
     }
   },
   'bot-wire': (el, snap) => {

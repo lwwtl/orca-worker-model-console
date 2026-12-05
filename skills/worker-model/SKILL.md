@@ -13,8 +13,8 @@ Use this skill to keep sub-worker model selection synchronized with `~/.orca/wor
 
 1. **Never hardcode `--agent / --model / --effort`** when starting a sub-worker unless the owner explicitly named a model for the current turn.
 2. **Resolve before dispatch**:
-   - **Preferred (MCP)**: Call the `worker-model` MCP tool `resolve_worker_model` (pass `bot` with your bot directory key or display name when known) and use the returned `flags` (or `agent` / `model` / `effort`) with `orca orchestration worker-start`. When creating a **new** worktree, also apply the returned `worktreeFlag` (`--worktree new-child` or `--worktree new-top-level`) if non-null; when reusing an existing workspace, keep `--worktree id:<existing>`.
-   - **CLI fallback**: If the MCP tool is not enabled for the current session, splice `$(worker-model flags --bot <botKey>)` into the command, and `$(worker-model worktree --bot <botKey>)` when creating a new worktree.
+   - **Preferred (MCP)**: Call the `worker-model` MCP tool `resolve_worker_model` (pass `bot` with your bot directory key or display name when known). Use `startFlags` (which includes `--agent / --model / --effort` plus any configured `--worktree`, `--keep-open`, and `--setup`) when creating a **new** worktree, or `reuseFlags` alongside `--worktree id:<existing>` when reusing an existing workspace.
+   - **CLI fallback**: If the MCP tool is not enabled for the current session, splice `$(worker-model flags --bot <botKey> --with-dispatch)` for new worktrees, or `$(worker-model flags --bot <botKey> --with-dispatch --reuse)` when reusing an existing workspace.
 3. **Engine failure fallback**:
    - If the primary engine fails due to quota exhaustion, outage, or unavailability, call `resolve_worker_model(bot, fallback: true)` or use `$(worker-model flags --bot <botKey> --fallback)`.
 4. **Precedence** (highest to lowest):
@@ -35,3 +35,4 @@ When the owner says something like "switch workers to Opus today", "pin Codex fo
   - "override until cleared" / "持续覆盖" → `scope: "locked"`
   - "set as default" / "设为默认" → `scope: "default"`
   - Worktree placement / 新建工作区挂载位置 → `worktree: "new-child"` (under Bot) / `"new-top-level"` (under repo root) / `"auto"` (bot decides) / `"inherit"` (clear per-bot override)
+  - Keep-open & setup hooks / 完工保留与 Setup Hook → `keepOpen: true | false | "inherit"`, `setup: "inherit" | "run" | "skip" | "follow"`

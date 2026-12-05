@@ -3,6 +3,27 @@
 export type Locale = 'zh' | 'en'
 export type LocalePref = 'auto' | Locale
 export type WorktreePolicy = 'auto' | 'new-child' | 'new-top-level'
+export type SetupPolicy = 'inherit' | 'run' | 'skip'
+export type AccountProviderId = 'codex' | 'claude' | 'antigravity'
+
+export type ManagedAccountView = {
+  /** 传给 `orca account select --account` 的标识（账号 UUID 或 `'system'`）。 */
+  id: string
+  /** 展示名（如邮箱或工作区标签）。 */
+  label: string
+  /** 完整标识/说明，用于 hover 提示。 */
+  detail: string
+  /** 是否为系统默认登录态（`--account system`）。 */
+  isSystem: boolean
+  /** 当前是否为 Orca 选中的活跃账号。 */
+  active: boolean
+  /** 账号自身的剩余额度百分比（取最紧时间窗口，未知时为 null）。 */
+  remainingPercent: number | null
+  /** 套餐计划（如 Pro）。 */
+  plan: string | null
+}
+
+export type ProviderAccountsState = Partial<Record<AccountProviderId, ManagedAccountView[]>>
 
 export type ModelSpec = {
   agent: string
@@ -21,6 +42,10 @@ export type BotOverrideConfig = {
   fallback?: ModelSpec
   /** 单 Bot 新建子 Worker 工作区的挂载位置策略；缺省时跟随全局 worktree 设置。 */
   worktree?: WorktreePolicy
+  /** 单 Bot 子 Worker 完工后是否保留工作区/终端（--keep-open）；缺省时跟随全局。 */
+  keepOpen?: boolean
+  /** 单 Bot 新建工作区的 setup hook 策略（--setup）；缺省时跟随全局。 */
+  setup?: SetupPolicy
 }
 
 export type WorkerModelConfig = {
@@ -30,6 +55,10 @@ export type WorkerModelConfig = {
   override: OverrideSpec | null
   /** 全局新建子 Worker 工作区的挂载位置策略（auto 由 Bot 自选 / new-child 挂在 Bot 下 / new-top-level 挂在项目根下）。 */
   worktree: WorktreePolicy
+  /** 全局子 Worker 完工后是否默认保持工作区/终端打开（--keep-open）。 */
+  keepOpen: boolean
+  /** 全局新建工作区的 setup hook 策略（inherit 跟随仓库 / run 始终执行 / skip 跳过）。 */
+  setup: SetupPolicy
   bots: Record<string, BotOverrideConfig>
   presets: Record<string, ModelSpec>
 }
@@ -119,13 +148,29 @@ export type DiscoveredBotView = {
   worktree: WorktreePolicy
   worktreeSource: 'bot' | 'global'
   botWorktree: WorktreePolicy | null
+  keepOpen: boolean
+  keepOpenSource: 'bot' | 'global'
+  botKeepOpen: boolean | null
+  setup: SetupPolicy
+  setupSource: 'bot' | 'global'
+  botSetup: SetupPolicy | null
 }
 
-/** 该 Bot 是否存在独立配置（含单 Bot 覆盖、专属默认或独立工作区挂载策略）。 */
+/** 该 Bot 是否存在独立配置（含单 Bot 模型覆盖、专属默认或独立派发策略）。 */
 export function botHasOwnSetting(
-  bot: Pick<DiscoveredBotView, 'botOverrideActive' | 'botDefault'> & { botWorktree?: WorktreePolicy | null }
+  bot: Pick<DiscoveredBotView, 'botOverrideActive' | 'botDefault'> & {
+    botWorktree?: WorktreePolicy | null
+    botKeepOpen?: boolean | null
+    botSetup?: SetupPolicy | null
+  }
 ): boolean {
-  return bot.botOverrideActive || bot.botDefault !== null || Boolean(bot.botWorktree)
+  return (
+    bot.botOverrideActive ||
+    bot.botDefault !== null ||
+    Boolean(bot.botWorktree) ||
+    bot.botKeepOpen !== undefined && bot.botKeepOpen !== null ||
+    Boolean(bot.botSetup)
+  )
 }
 
 /** 该 Bot 的专属默认是否正被全局覆盖暂时压住。 */
@@ -258,6 +303,11 @@ export type DashboardSnapshot = {
   globalOverrideActive: boolean
   globalWorktree: WorktreePolicy
   globalWorktreeFlag: string | null
+  globalKeepOpen: boolean
+  globalKeepOpenFlag: string | null
+  globalSetup: SetupPolicy
+  globalSetupFlag: string | null
+  accounts: ProviderAccountsState
   fallbackFlags: string
   bots: DiscoveredBotView[]
   agents: DiscoveredAgent[]
@@ -278,10 +328,14 @@ export type ConfigAction =
   | { type: 'setGlobalDefault'; spec: ModelSpec; clearOverride?: boolean }
   | { type: 'setGlobalFallback'; spec: ModelSpec }
   | { type: 'setGlobalWorktree'; worktree: WorktreePolicy }
+  | { type: 'setGlobalKeepOpen'; keepOpen: boolean }
+  | { type: 'setGlobalSetup'; setup: SetupPolicy }
   | { type: 'setBotOverride'; botKey: string; spec: ModelSpec; mode: OverrideMode; expires?: string; note?: string }
   | { type: 'clearBotOverride'; botKey: string }
   | { type: 'setBotDefault'; botKey: string; spec: ModelSpec | null }
   | { type: 'setBotWorktree'; botKey: string; worktree: WorktreePolicy | null }
+  | { type: 'setBotKeepOpen'; botKey: string; keepOpen: boolean | null }
+  | { type: 'setBotSetup'; botKey: string; setup: SetupPolicy | null }
   | { type: 'resetAllOverrides' }
   | { type: 'savePreset'; name: string; spec: ModelSpec }
   | { type: 'deletePreset'; name: string }
@@ -303,6 +357,7 @@ declare module 'orca' {
     'integration.skill': { input: { target: SkillTargetId; action: 'install' | 'uninstall' }; output: DashboardSnapshot }
     'integration.soulPreview': { input: { botKey: string }; output: { block: string; status: BotSoulStatus } }
     'integration.syncAll': { input: { includeUnwiredBots?: boolean }; output: DashboardSnapshot }
+    'account.select': { input: { agent: AccountProviderId; account: string }; output: DashboardSnapshot }
     'update.ack': { output: DashboardSnapshot }
   }
   interface PluginPanelEvents {

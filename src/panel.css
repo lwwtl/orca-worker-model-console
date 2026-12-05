@@ -192,13 +192,30 @@ small, .mut { color: var(--mut); }
 .main.override { background: color-mix(in srgb, var(--warn) 20%, var(--card)); border-color: var(--warn); }
 .main-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .main-foot {
-  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  display: flex; flex-direction: column; gap: 6px;
   padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--bd) 65%, transparent);
+}
+.main-foot-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
 }
 .main-foot-lbl {
   display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--mut); white-space: nowrap;
 }
 .main-foot-lbl svg { width: 13px; height: 13px; opacity: 0.85; flex: none; }
+.pill-toggle {
+  display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 7px;
+  border: 1px solid color-mix(in srgb, var(--bd) 85%, transparent); background: transparent;
+  color: var(--mut); font-size: 11px; cursor: pointer; white-space: nowrap;
+  transition: background-color 0.18s var(--ease), border-color 0.18s var(--ease), color 0.18s var(--ease);
+}
+.pill-toggle:hover:not(:disabled) { border-color: color-mix(in srgb, var(--acc) 55%, var(--bd)); color: var(--fg); }
+.pill-toggle.on {
+  background: color-mix(in srgb, var(--acc) 18%, var(--card));
+  border-color: color-mix(in srgb, var(--acc) 65%, var(--bd));
+  color: var(--fg); font-weight: 550;
+}
+.pill-toggle i { width: 6px; height: 6px; border-radius: 50%; background: var(--bd); transition: background-color 0.18s var(--ease); }
+.pill-toggle.on i { background: var(--acc); }
 .seg-ctl.compact { flex: none; padding: 2px; }
 .seg-ctl.compact button { flex: 0 0 auto; height: 22px; padding: 0 8px; font-size: 11px; }
 .seg-ctl.compact button.on { border: 1px solid color-mix(in srgb, var(--bd) 65%, transparent); }
@@ -307,6 +324,33 @@ button.tag:focus-visible { outline: 2px solid color-mix(in srgb, var(--acc) 60%,
 .money { display: flex; flex-direction: column; gap: 3px; }
 .money-inline { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
 .money .big { font-size: 17px; font-weight: 650; font-variant-numeric: tabular-nums; line-height: 1.2; }
+
+/* 池卡内多账号切换条 */
+.acct-bar {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 5px;
+  padding: 5px 7px; border-radius: 8px;
+  background: color-mix(in srgb, var(--fg) 4%, transparent);
+  border: 1px solid color-mix(in srgb, var(--bd) 60%, transparent);
+}
+.acct-lbl {
+  display: inline-flex; align-items: center; gap: 4px; font-size: 10.5px; color: var(--mut); margin-right: 2px; white-space: nowrap;
+}
+.acct-lbl svg { width: 11.5px; height: 11.5px; opacity: 0.8; }
+.acct-chip {
+  display: inline-flex; align-items: center; gap: 4px; height: 21px; padding: 0 7px; border-radius: 6px;
+  border: 1px solid transparent; background: transparent; color: var(--mut); font-size: 11px; cursor: pointer;
+  white-space: nowrap; max-width: 100%; font-variant-numeric: tabular-nums;
+  transition: background-color 0.16s var(--ease), border-color 0.16s var(--ease), color 0.16s var(--ease);
+}
+.acct-chip:hover:not(:disabled) { background: var(--card); border-color: color-mix(in srgb, var(--acc) 45%, var(--bd)); color: var(--fg); }
+.acct-chip.on {
+  background: var(--card); border-color: color-mix(in srgb, var(--acc) 60%, var(--bd));
+  color: var(--fg); font-weight: 550; box-shadow: 0 1px 2px color-mix(in srgb, var(--fg) 10%, transparent);
+}
+.acct-chip:disabled { opacity: 0.55; cursor: default; }
+.acct-chip .adot { width: 5px; height: 5px; border-radius: 50%; background: var(--acc); flex: none; }
+.acct-chip .apct { font-size: 10px; color: var(--mut); font-weight: 500; }
+.acct-chip .apct.lvl-warn, .acct-chip .apct.lvl-bad { color: var(--lv-fg); }
 
 /* 模型芯片与搜索 */
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }

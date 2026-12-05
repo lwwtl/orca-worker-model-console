@@ -9,6 +9,7 @@ import type {
   OverrideMode,
   OverrideSpec,
   ResolutionSource,
+  SetupPolicy,
   WorkerModelConfig,
   WorktreePolicy
 } from './protocol.ts'
@@ -19,6 +20,8 @@ export const DEFAULT_CONFIG: WorkerModelConfig = {
   fallback: { agent: 'codex', effort: 'high' },
   override: null,
   worktree: 'auto',
+  keepOpen: false,
+  setup: 'inherit',
   bots: {},
   presets: {}
 }
@@ -31,6 +34,18 @@ export function formatWorktreeFlag(policy: WorktreePolicy): string | null {
   return policy === 'new-child' || policy === 'new-top-level' ? `--worktree ${policy}` : null
 }
 
+export function parseSetupPolicy(raw: unknown): SetupPolicy | null {
+  return raw === 'inherit' || raw === 'run' || raw === 'skip' ? raw : null
+}
+
+export function formatKeepOpenFlag(keepOpen: boolean): string | null {
+  return keepOpen ? '--keep-open' : null
+}
+
+export function formatSetupFlag(setup: SetupPolicy): string | null {
+  return setup === 'run' || setup === 'skip' ? `--setup ${setup}` : null
+}
+
 export function resolveWorktreeForBot(
   config: WorkerModelConfig,
   botKey?: string | null
@@ -38,6 +53,35 @@ export function resolveWorktreeForBot(
   const botPolicy = botKey ? parseWorktreePolicy(config.bots[botKey]?.worktree) : null
   if (botPolicy) return { policy: botPolicy, source: 'bot' }
   return { policy: parseWorktreePolicy(config.worktree) ?? 'auto', source: 'global' }
+}
+
+export function resolveKeepOpenForBot(
+  config: WorkerModelConfig,
+  botKey?: string | null
+): { value: boolean; source: 'bot' | 'global' } {
+  const botVal = botKey ? config.bots[botKey]?.keepOpen : undefined
+  if (typeof botVal === 'boolean') return { value: botVal, source: 'bot' }
+  return { value: config.keepOpen === true, source: 'global' }
+}
+
+export function resolveSetupForBot(
+  config: WorkerModelConfig,
+  botKey?: string | null
+): { policy: SetupPolicy; source: 'bot' | 'global' } {
+  const botPolicy = botKey ? parseSetupPolicy(config.bots[botKey]?.setup) : null
+  if (botPolicy) return { policy: botPolicy, source: 'bot' }
+  return { policy: parseSetupPolicy(config.setup) ?? 'inherit', source: 'global' }
+}
+
+function botEntryHasFields(entry: BotOverrideConfig): boolean {
+  return Boolean(
+    entry.default ||
+      entry.override ||
+      entry.fallback ||
+      entry.worktree ||
+      typeof entry.keepOpen === 'boolean' ||
+      entry.setup
+  )
 }
 
 export function getUserHome(): string {
@@ -110,6 +154,8 @@ export function buildInitialConfig(agents: readonly DiscoveredAgent[]): WorkerMo
     fallback: specFromAgent(secondary),
     override: null,
     worktree: 'auto',
+    keepOpen: false,
+    setup: 'inherit',
     bots: {},
     presets
   }
@@ -158,6 +204,8 @@ export function normalizeConfig(raw: unknown, seed: WorkerModelConfig = cloneDef
     fallback: safeSpecOr(obj.fallback, seed.fallback),
     override: sanitizeOverride(obj.override),
     worktree: parseWorktreePolicy(obj.worktree) ?? seed.worktree ?? 'auto',
+    keepOpen: typeof obj.keepOpen === 'boolean' ? obj.keepOpen : seed.keepOpen ?? false,
+    setup: parseSetupPolicy(obj.setup) ?? seed.setup ?? 'inherit',
     bots: {},
     presets: {}
   }
@@ -185,7 +233,10 @@ export function normalizeConfig(raw: unknown, seed: WorkerModelConfig = cloneDef
       }
       const wt = parseWorktreePolicy(entry.worktree)
       if (wt) normalized.worktree = wt
-      if (normalized.default || normalized.override || normalized.fallback || normalized.worktree) {
+      if (typeof entry.keepOpen === 'boolean') normalized.keepOpen = entry.keepOpen
+      const st = parseSetupPolicy(entry.setup)
+      if (st) normalized.setup = st
+      if (botEntryHasFields(normalized)) {
         out.bots[key.trim()] = normalized
       }
     }
@@ -333,6 +384,16 @@ export function applyConfigAction(
       next.worktree = policy
       return next
     }
+    case 'setGlobalKeepOpen': {
+      next.keepOpen = action.keepOpen === true
+      return next
+    }
+    case 'setGlobalSetup': {
+      const policy = parseSetupPolicy(action.setup)
+      if (!policy) throw new Error('无效的 Setup Hook 策略。')
+      next.setup = policy
+      return next
+    }
     case 'setBotOverride': {
       const botKey = action.botKey.trim()
       if (!botKey) throw new Error('Bot 标识不能为空。')
@@ -346,7 +407,7 @@ export function applyConfigAction(
       const entry = next.bots[botKey]
       if (entry) {
         delete entry.override
-        if (!entry.default && !entry.fallback && !entry.worktree) delete next.bots[botKey]
+        if (!botEntryHasFields(entry)) delete next.bots[botKey]
       }
       return next
     }
@@ -357,7 +418,7 @@ export function applyConfigAction(
         const entry = next.bots[botKey]
         if (entry) {
           delete entry.default
-          if (!entry.override && !entry.fallback && !entry.worktree) delete next.bots[botKey]
+          if (!botEntryHasFields(entry)) delete next.bots[botKey]
         }
       } else {
         const entry = next.bots[botKey] ?? {}
@@ -373,7 +434,7 @@ export function applyConfigAction(
         const entry = next.bots[botKey]
         if (entry) {
           delete entry.worktree
-          if (!entry.default && !entry.override && !entry.fallback) delete next.bots[botKey]
+          if (!botEntryHasFields(entry)) delete next.bots[botKey]
         }
       } else {
         const policy = parseWorktreePolicy(action.worktree)
@@ -384,11 +445,45 @@ export function applyConfigAction(
       }
       return next
     }
+    case 'setBotKeepOpen': {
+      const botKey = action.botKey.trim()
+      if (!botKey) throw new Error('Bot 标识不能为空。')
+      if (action.keepOpen === null) {
+        const entry = next.bots[botKey]
+        if (entry) {
+          delete entry.keepOpen
+          if (!botEntryHasFields(entry)) delete next.bots[botKey]
+        }
+      } else {
+        const entry = next.bots[botKey] ?? {}
+        entry.keepOpen = action.keepOpen === true
+        next.bots[botKey] = entry
+      }
+      return next
+    }
+    case 'setBotSetup': {
+      const botKey = action.botKey.trim()
+      if (!botKey) throw new Error('Bot 标识不能为空。')
+      if (action.setup === null) {
+        const entry = next.bots[botKey]
+        if (entry) {
+          delete entry.setup
+          if (!botEntryHasFields(entry)) delete next.bots[botKey]
+        }
+      } else {
+        const policy = parseSetupPolicy(action.setup)
+        if (!policy) throw new Error('无效的 Setup Hook 策略。')
+        const entry = next.bots[botKey] ?? {}
+        entry.setup = policy
+        next.bots[botKey] = entry
+      }
+      return next
+    }
     case 'resetAllOverrides': {
       next.override = null
       for (const [botKey, entry] of Object.entries(next.bots)) {
         delete entry.override
-        if (!entry.default && !entry.fallback && !entry.worktree) delete next.bots[botKey]
+        if (!botEntryHasFields(entry)) delete next.bots[botKey]
       }
       return next
     }

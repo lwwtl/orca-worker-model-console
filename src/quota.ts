@@ -5,7 +5,16 @@ import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 import { promisify } from 'node:util'
 import { getUserHome } from './config.ts'
-import type { QuotaMoney, QuotaPool, QuotaProviderState, QuotaWindow, QuotaWindowKind } from './protocol.ts'
+import type {
+  AccountProviderId,
+  ManagedAccountView,
+  ProviderAccountsState,
+  QuotaMoney,
+  QuotaPool,
+  QuotaProviderState,
+  QuotaWindow,
+  QuotaWindowKind
+} from './protocol.ts'
 
 const execFileAsync = promisify(execFile)
 
@@ -167,7 +176,157 @@ export async function fetchAntigravityQuota(): Promise<QuotaProviderState> {
   }
 }
 
-export async function fetchCodexQuota(): Promise<QuotaProviderState> {
+function tightestRemainingFromRateLimit(rl: Record<string, unknown> | null | undefined): {
+  remainingPercent: number | null
+  plan: string | null
+} {
+  if (!rl || rl.status !== 'ok') return { remainingPercent: null, plan: null }
+  const values: number[] = []
+  for (const key of ['session', 'weekly', 'monthly']) {
+    const w = rl[key] as { usedPercent?: unknown } | null | undefined
+    if (w && typeof w.usedPercent === 'number' && Number.isFinite(w.usedPercent)) {
+      values.push(clampPercent(100 - w.usedPercent))
+    }
+  }
+  const rawPlan = typeof rl.planType === 'string' && rl.planType.trim() ? rl.planType.trim() : null
+  return {
+    remainingPercent: values.length > 0 ? Math.min(...values) : null,
+    plan: rawPlan ? rawPlan.charAt(0).toUpperCase() + rawPlan.slice(1) : null
+  }
+}
+
+function assignAccountShortLabels(entries: ManagedAccountView[]): ManagedAccountView[] {
+  const prefixCounts = new Map<string, number>()
+  const prefixes = entries.map((e) => {
+    const raw = e.label.trim()
+    const at = raw.indexOf('@')
+    const p = at > 0 ? raw.slice(0, at) : raw
+    prefixCounts.set(p, (prefixCounts.get(p) ?? 0) + 1)
+    return p
+  })
+  return entries.map((e, i) => {
+    const p = prefixes[i]
+    const label = (prefixCounts.get(p) ?? 0) > 1 ? e.label : p
+    return { ...e, label: label.length > 18 ? `${label.slice(0, 17)}…` : label }
+  })
+}
+
+/** 从 `orca account list --json` 的 result 中解析各 Provider 的多账号与对应剩余额度。 */
+export function parseManagedAccounts(result: unknown): ProviderAccountsState {
+  const root = result && typeof result === 'object' ? (result as Record<string, unknown>) : null
+  if (!root) return {}
+  const rateLimits = (root.rateLimits && typeof root.rateLimits === 'object'
+    ? (root.rateLimits as Record<string, unknown>)
+    : {}) as Record<string, unknown>
+
+  const out: ProviderAccountsState = {}
+
+  const parseStandardProvider = (
+    providerId: 'codex' | 'claude',
+    inactiveKey: 'inactiveCodexAccounts' | 'inactiveClaudeAccounts',
+    systemInactiveId: string
+  ) => {
+    const sec = root[providerId] as Record<string, unknown> | undefined
+    if (!sec || typeof sec !== 'object') return
+    const rawAccounts = Array.isArray(sec.accounts) ? (sec.accounts as Array<Record<string, unknown>>) : []
+    const sys = sec.systemDefault as Record<string, unknown> | undefined
+    const hasSystem = Boolean(sys && sys.hasAuth === true)
+    const activeId = typeof sec.activeAccountId === 'string' && sec.activeAccountId.trim() ? sec.activeAccountId.trim() : null
+
+    const inactiveMap = new Map<string, Record<string, unknown>>()
+    const inactiveList = Array.isArray(rateLimits[inactiveKey])
+      ? (rateLimits[inactiveKey] as Array<Record<string, unknown>>)
+      : []
+    for (const item of inactiveList) {
+      if (item && typeof item.accountId === 'string' && item.rateLimits && typeof item.rateLimits === 'object') {
+        inactiveMap.set(item.accountId, item.rateLimits as Record<string, unknown>)
+      }
+    }
+    const activeRl = rateLimits[providerId] as Record<string, unknown> | undefined
+
+    const list: ManagedAccountView[] = []
+    for (const acc of rawAccounts) {
+      const id = typeof acc.id === 'string' ? acc.id.trim() : ''
+      if (!id) continue
+      const email = typeof acc.email === 'string' && acc.email.trim() ? acc.email.trim() : ''
+      const ws = typeof acc.workspaceLabel === 'string' && acc.workspaceLabel.trim() ? acc.workspaceLabel.trim() : ''
+      const active = activeId === id
+      const rl = active ? activeRl : inactiveMap.get(id)
+      const q = tightestRemainingFromRateLimit(rl)
+      const baseLabel = email || ws || id.slice(0, 8)
+      const detail = [email || id, ws].filter(Boolean).join(' · ')
+      list.push({
+        id,
+        label: baseLabel,
+        detail,
+        isSystem: false,
+        active,
+        remainingPercent: q.remainingPercent,
+        plan: q.plan
+      })
+    }
+
+    if (hasSystem) {
+      const email = typeof sys?.email === 'string' && sys.email.trim() ? sys.email.trim() : ''
+      const ws = typeof sys?.workspaceLabel === 'string' && sys.workspaceLabel.trim() ? sys.workspaceLabel.trim() : ''
+      const active = activeId === null
+      const rl = active ? activeRl : inactiveMap.get(systemInactiveId)
+      const q = tightestRemainingFromRateLimit(rl)
+      const baseLabel = email || 'System'
+      const detail = [email || 'System default', ws].filter(Boolean).join(' · ')
+      list.push({
+        id: 'system',
+        label: baseLabel,
+        detail,
+        isSystem: true,
+        active,
+        remainingPercent: q.remainingPercent,
+        plan: q.plan
+      })
+    }
+
+    if (list.length > 0) {
+      out[providerId] = assignAccountShortLabels(list)
+    }
+  }
+
+  parseStandardProvider('codex', 'inactiveCodexAccounts', 'codex-system-default')
+  parseStandardProvider('claude', 'inactiveClaudeAccounts', 'claude-system-default')
+
+  const agy = root.antigravity as Record<string, unknown> | undefined
+  if (agy && typeof agy === 'object' && Array.isArray(agy.accounts)) {
+    const selectedId =
+      (typeof agy.selectedAccountId === 'string' && agy.selectedAccountId.trim()) ||
+      (typeof agy.activeAccountId === 'string' && agy.activeAccountId.trim()) ||
+      null
+    const list: ManagedAccountView[] = []
+    for (const raw of agy.accounts as Array<Record<string, unknown>>) {
+      const id = typeof raw.id === 'string' ? raw.id.trim() : ''
+      if (!id) continue
+      const email = typeof raw.email === 'string' && raw.email.trim() ? raw.email.trim() : ''
+      const method = typeof raw.authMethod === 'string' && raw.authMethod.trim() ? raw.authMethod.trim() : ''
+      list.push({
+        id,
+        label: email || id.slice(0, 8),
+        detail: [email || id, method].filter(Boolean).join(' · '),
+        isSystem: false,
+        active: selectedId === id,
+        remainingPercent: null,
+        plan: null
+      })
+    }
+    if (list.length > 0) {
+      out.antigravity = assignAccountShortLabels(list)
+    }
+  }
+
+  return out
+}
+
+export async function fetchCodexQuotaAndAccounts(): Promise<{
+  codex: QuotaProviderState
+  accounts: ProviderAccountsState
+}> {
   const base: QuotaProviderState = {
     id: 'codex',
     name: 'Codex',
@@ -186,13 +345,34 @@ export async function fetchCodexQuota(): Promise<QuotaProviderState> {
     if (parsed.ok !== true) {
       throw new Error(typeof parsed.error?.message === 'string' ? parsed.error.message : 'orca account list failed')
     }
-    const codex = parseCodexRateLimits(parsed.result)
-    return { ...base, ...codex, updatedAt: codex.updatedAt ?? base.updatedAt }
+    const accounts = parseManagedAccounts(parsed.result)
+    try {
+      const codex = parseCodexRateLimits(parsed.result)
+      return { codex: { ...base, ...codex, updatedAt: codex.updatedAt ?? base.updatedAt }, accounts }
+    } catch (err) {
+      return { codex: { ...base, status: 'error', error: errorText(err) }, accounts }
+    }
   } catch (err) {
     if (isCommandNotFound(err)) {
-      return { ...base, status: 'unavailable', error: 'orca_not_installed', updatedAt: null }
+      return { codex: { ...base, status: 'unavailable', error: 'orca_not_installed', updatedAt: null }, accounts: {} }
     }
-    return { ...base, status: 'error', error: errorText(err) }
+    return { codex: { ...base, status: 'error', error: errorText(err) }, accounts: {} }
+  }
+}
+
+export async function fetchCodexQuota(): Promise<QuotaProviderState> {
+  return (await fetchCodexQuotaAndAccounts()).codex
+}
+
+export async function selectOrcaAccount(agent: AccountProviderId, account: string): Promise<void> {
+  const { stdout } = await execFileAsync(
+    resolveOrcaBin(),
+    ['account', 'select', '--agent', agent, '--account', account, '--json'],
+    { timeout: ORCA_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 }
+  )
+  const parsed = JSON.parse(stdout) as { ok?: unknown; error?: { message?: unknown } }
+  if (parsed.ok !== true) {
+    throw new Error(typeof parsed.error?.message === 'string' ? parsed.error.message : 'orca account select failed')
   }
 }
 

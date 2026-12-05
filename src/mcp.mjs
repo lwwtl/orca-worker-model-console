@@ -12,6 +12,8 @@ const FALLBACK_DEFAULT_CONFIG = {
   fallback: { agent: 'codex', effort: 'high' },
   override: null,
   worktree: 'auto',
+  keepOpen: false,
+  setup: 'inherit',
   bots: {},
   presets: {}
 }
@@ -24,10 +26,46 @@ export function formatWorktreeFlag(policy) {
   return policy === 'new-child' || policy === 'new-top-level' ? `--worktree ${policy}` : null
 }
 
+export function parseSetupPolicy(raw) {
+  return raw === 'inherit' || raw === 'run' || raw === 'skip' ? raw : null
+}
+
+export function formatKeepOpenFlag(keepOpen) {
+  return keepOpen === true ? '--keep-open' : null
+}
+
+export function formatSetupFlag(setup) {
+  return setup === 'run' || setup === 'skip' ? `--setup ${setup}` : null
+}
+
 export function resolveWorktree(cfg, botId = null) {
   const botPolicy = botId ? parseWorktreePolicy(cfg?.bots?.[botId]?.worktree) : null
   if (botPolicy) return { policy: botPolicy, source: 'bot' }
   return { policy: parseWorktreePolicy(cfg?.worktree) ?? 'auto', source: 'global' }
+}
+
+export function resolveKeepOpen(cfg, botId = null) {
+  const botVal = botId ? cfg?.bots?.[botId]?.keepOpen : undefined
+  if (typeof botVal === 'boolean') return { value: botVal, source: 'bot' }
+  return { value: cfg?.keepOpen === true, source: 'global' }
+}
+
+export function resolveSetup(cfg, botId = null) {
+  const botPolicy = botId ? parseSetupPolicy(cfg?.bots?.[botId]?.setup) : null
+  if (botPolicy) return { policy: botPolicy, source: 'bot' }
+  return { policy: parseSetupPolicy(cfg?.setup) ?? 'inherit', source: 'global' }
+}
+
+function botEntryHasFields(entry) {
+  return Boolean(
+    entry &&
+      (entry.default ||
+        entry.override ||
+        entry.fallback ||
+        entry.worktree ||
+        typeof entry.keepOpen === 'boolean' ||
+        entry.setup)
+  )
 }
 
 export function getOrcaHome() {
@@ -84,6 +122,8 @@ export function loadConfig(configPath = getConfigPath()) {
       fallback: safeSpec(parsed.fallback, FALLBACK_DEFAULT_CONFIG.fallback),
       override: sanitizeOverride(parsed.override),
       worktree: parseWorktreePolicy(parsed.worktree) ?? 'auto',
+      keepOpen: typeof parsed.keepOpen === 'boolean' ? parsed.keepOpen : false,
+      setup: parseSetupPolicy(parsed.setup) ?? 'inherit',
       bots: parsed.bots && typeof parsed.bots === 'object' ? parsed.bots : {},
       presets: parsed.presets && typeof parsed.presets === 'object' ? parsed.presets : {}
     }
@@ -210,7 +250,7 @@ const MCP_TOOLS = [
   {
     name: 'resolve_worker_model',
     description:
-      'Resolve the active sub-worker model (--agent / --model / --effort) and new-worktree placement policy (--worktree new-child | new-top-level) from Orca Worker Model Console. Call this before spawning a sub-worker (e.g. `orca orchestration worker-start`) instead of hardcoding model or worktree placement flags, unless the owner explicitly requested one for this turn. Apply worktreeFlag only when creating a new worktree (keep --worktree id:<existing> when reusing). Pass fallback=true when the primary engine is unavailable.',
+      'Resolve the active sub-worker model (--agent / --model / --effort) and dispatch policies (--worktree, --keep-open, --setup) from Orca Worker Model Console. Call before `orca orchestration worker-start` instead of hardcoding flags. Use `startFlags` when creating a new worktree, or `reuseFlags` alongside `--worktree id:<existing>` when reusing an existing workspace. Pass fallback=true when the primary engine is unavailable.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -264,6 +304,17 @@ const MCP_TOOLS = [
           enum: ['auto', 'new-child', 'new-top-level', 'inherit'],
           description:
             'Optional new-worktree placement policy: "auto" (bot decides), "new-child" (under triggering Bot), "new-top-level" (under repo root), or "inherit" (clear per-bot override when `bot` is given).'
+        },
+        keepOpen: {
+          type: ['boolean', 'string'],
+          description:
+            'Optional --keep-open policy: true (keep worker open after finish), false (auto-release), or "inherit" (clear per-bot override when `bot` is given).'
+        },
+        setup: {
+          type: 'string',
+          enum: ['inherit', 'run', 'skip', 'follow'],
+          description:
+            'Optional --setup hook policy for new worktrees: "inherit" (repo default), "run", "skip", or "follow" (clear per-bot override when `bot` is given).'
         }
       },
       additionalProperties: false
@@ -297,8 +348,15 @@ function executeMcpTool(name, rawArgs) {
     const { spec, source } = resolveEffective(cfg, botId, fallback, today)
     const fb = resolveEffective(cfg, botId, true, today)
     const wt = resolveWorktree(cfg, botId)
+    const ko = resolveKeepOpen(cfg, botId)
+    const st = resolveSetup(cfg, botId)
     const flags = formatFlags(spec)
     const worktreeFlag = formatWorktreeFlag(wt.policy)
+    const keepOpenFlag = formatKeepOpenFlag(ko.value)
+    const setupFlag = formatSetupFlag(st.policy)
+    const dispatchFlags = [worktreeFlag, keepOpenFlag, setupFlag].filter(Boolean).join(' ')
+    const startFlags = [flags, worktreeFlag, keepOpenFlag, setupFlag].filter(Boolean).join(' ')
+    const reuseFlags = [flags, keepOpenFlag].filter(Boolean).join(' ')
     return {
       bot: botId,
       agent: spec.agent,
@@ -308,7 +366,15 @@ function executeMcpTool(name, rawArgs) {
       worktree: wt.policy,
       worktreeSource: wt.source,
       worktreeFlag,
-      startFlags: worktreeFlag ? `${flags} ${worktreeFlag}` : flags,
+      keepOpen: ko.value,
+      keepOpenSource: ko.source,
+      keepOpenFlag,
+      setup: st.policy,
+      setupSource: st.source,
+      setupFlag,
+      dispatchFlags,
+      startFlags,
+      reuseFlags,
       source,
       expires: spec.expires ?? null,
       note: spec.note ?? null,
@@ -325,9 +391,13 @@ function executeMcpTool(name, rawArgs) {
     const cfg = loadConfig(configPath)
     const global = resolveEffective(cfg, null, false, today)
     const globalWt = resolveWorktree(cfg, null)
+    const globalKo = resolveKeepOpen(cfg, null)
+    const globalSt = resolveSetup(cfg, null)
     const bots = discoverLocalBots().map((b) => {
       const resolved = resolveEffective(cfg, b.id, false, today)
       const wt = resolveWorktree(cfg, b.id)
+      const ko = resolveKeepOpen(cfg, b.id)
+      const st = resolveSetup(cfg, b.id)
       return {
         id: b.id,
         name: b.name,
@@ -337,7 +407,13 @@ function executeMcpTool(name, rawArgs) {
         flags: formatFlags(resolved.spec),
         worktree: wt.policy,
         worktreeSource: wt.source,
-        worktreeFlag: formatWorktreeFlag(wt.policy)
+        worktreeFlag: formatWorktreeFlag(wt.policy),
+        keepOpen: ko.value,
+        keepOpenSource: ko.source,
+        keepOpenFlag: formatKeepOpenFlag(ko.value),
+        setup: st.policy,
+        setupSource: st.source,
+        setupFlag: formatSetupFlag(st.policy)
       }
     })
     return {
@@ -349,6 +425,10 @@ function executeMcpTool(name, rawArgs) {
         flags: formatFlags(global.spec),
         worktree: globalWt.policy,
         worktreeFlag: formatWorktreeFlag(globalWt.policy),
+        keepOpen: globalKo.value,
+        keepOpenFlag: formatKeepOpenFlag(globalKo.value),
+        setup: globalSt.policy,
+        setupFlag: formatSetupFlag(globalSt.policy),
         default: cfg.default,
         override: cfg.override,
         overrideActive: isOverrideActive(cfg.override, today),
@@ -367,8 +447,10 @@ function executeMcpTool(name, rawArgs) {
       (typeof args.preset === 'string' && Boolean(args.preset.trim())) ||
       (typeof args.agent === 'string' && Boolean(args.agent.trim()))
     const hasWorktreeUpdate = typeof args.worktree === 'string' && Boolean(args.worktree.trim())
-    if (!hasModelUpdate && !hasWorktreeUpdate) {
-      throw new Error('Provide either preset/agent to update model or worktree to update placement policy.')
+    const hasKeepOpenUpdate = typeof args.keepOpen === 'boolean' || (typeof args.keepOpen === 'string' && Boolean(args.keepOpen.trim()))
+    const hasSetupUpdate = typeof args.setup === 'string' && Boolean(args.setup.trim())
+    if (!hasModelUpdate && !hasWorktreeUpdate && !hasKeepOpenUpdate && !hasSetupUpdate) {
+      throw new Error('Provide preset/agent to update model or worktree/keepOpen/setup to update dispatch policy.')
     }
 
     if (hasWorktreeUpdate) {
@@ -378,7 +460,7 @@ function executeMcpTool(name, rawArgs) {
         const entry = cfg.bots?.[botId]
         if (entry && typeof entry === 'object') {
           delete entry.worktree
-          if (!entry.default && !entry.override && !entry.fallback) delete cfg.bots[botId]
+          if (!botEntryHasFields(entry)) delete cfg.bots[botId]
         }
       } else {
         const policy = parseWorktreePolicy(rawWt)
@@ -387,6 +469,45 @@ function executeMcpTool(name, rawArgs) {
           cfg.bots[botId] = { ...(cfg.bots[botId] || {}), worktree: policy }
         } else {
           cfg.worktree = policy
+        }
+      }
+    }
+
+    if (hasKeepOpenUpdate) {
+      if (args.keepOpen === 'inherit') {
+        if (!botId) throw new Error('keepOpen="inherit" requires a bot target.')
+        const entry = cfg.bots?.[botId]
+        if (entry && typeof entry === 'object') {
+          delete entry.keepOpen
+          if (!botEntryHasFields(entry)) delete cfg.bots[botId]
+        }
+      } else if (typeof args.keepOpen === 'boolean') {
+        if (botId) {
+          cfg.bots[botId] = { ...(cfg.bots[botId] || {}), keepOpen: args.keepOpen }
+        } else {
+          cfg.keepOpen = args.keepOpen
+        }
+      } else {
+        throw new Error('keepOpen must be boolean true/false or "inherit".')
+      }
+    }
+
+    if (hasSetupUpdate) {
+      const rawSt = args.setup.trim()
+      if (rawSt === 'follow') {
+        if (!botId) throw new Error('setup="follow" requires a bot target.')
+        const entry = cfg.bots?.[botId]
+        if (entry && typeof entry === 'object') {
+          delete entry.setup
+          if (!botEntryHasFields(entry)) delete cfg.bots[botId]
+        }
+      } else {
+        const policy = parseSetupPolicy(rawSt)
+        if (!policy) throw new Error(`Unsupported setup policy "${rawSt}". Expected inherit, run, skip, or follow.`)
+        if (botId) {
+          cfg.bots[botId] = { ...(cfg.bots[botId] || {}), setup: policy }
+        } else {
+          cfg.setup = policy
         }
       }
     }
@@ -430,12 +551,14 @@ function executeMcpTool(name, rawArgs) {
         }
       }
     } else {
-      scope = 'worktree'
+      scope = 'dispatch'
     }
 
     saveConfig(cfg, configPath)
     const resolved = resolveEffective(cfg, botId, false, today)
     const wt = resolveWorktree(cfg, botId)
+    const ko = resolveKeepOpen(cfg, botId)
+    const st = resolveSetup(cfg, botId)
     return {
       ok: true,
       scope,
@@ -445,6 +568,12 @@ function executeMcpTool(name, rawArgs) {
       worktree: wt.policy,
       worktreeSource: wt.source,
       worktreeFlag: formatWorktreeFlag(wt.policy),
+      keepOpen: ko.value,
+      keepOpenSource: ko.source,
+      keepOpenFlag: formatKeepOpenFlag(ko.value),
+      setup: st.policy,
+      setupSource: st.source,
+      setupFlag: formatSetupFlag(st.policy),
       source: resolved.source
     }
   }
@@ -456,7 +585,7 @@ function executeMcpTool(name, rawArgs) {
       for (const [key, entry] of Object.entries(cfg.bots || {})) {
         if (!entry || typeof entry !== 'object') continue
         delete entry.override
-        if (!entry.default && !entry.fallback && !entry.worktree) delete cfg.bots[key]
+        if (!botEntryHasFields(entry)) delete cfg.bots[key]
       }
       saveConfig(cfg, configPath)
       return { ok: true, cleared: 'all' }
@@ -467,7 +596,7 @@ function executeMcpTool(name, rawArgs) {
       if (entry && typeof entry === 'object') {
         delete entry.override
         if (args.clearDefault === true) delete entry.default
-        if (!entry.default && !entry.override && !entry.fallback && !entry.worktree) delete cfg.bots[botId]
+        if (!botEntryHasFields(entry)) delete cfg.bots[botId]
       }
       saveConfig(cfg, configPath)
       return { ok: true, cleared: 'bot', bot: botId }
@@ -577,7 +706,9 @@ function parseCliFlags(argv) {
       token === '--default' ||
       token === '--all' ||
       token === '--keep-override' ||
-      token === '--with-worktree'
+      token === '--with-worktree' ||
+      token === '--with-dispatch' ||
+      token === '--reuse'
     ) {
       opts[token.slice(2)] = true
     } else if (token.startsWith('--bot=')) {
@@ -627,9 +758,12 @@ export function runCli(argv) {
         `worker-model ${MCP_VERSION} — Orca Bot sub-worker model resolver & switcher`,
         '',
         'Usage:',
-        '  worker-model flags [--bot <key|name>] [--fallback] [--with-worktree]',
+        '  worker-model flags [--bot <key|name>] [--fallback] [--with-worktree | --with-dispatch] [--reuse]',
+        '  worker-model dispatch-flags [--bot <key|name>] [--reuse]',
         '  worker-model worktree [--bot <key|name>]',
         '  worker-model worktree set <auto|new-child|new-top-level|inherit> [--bot <key>]',
+        '  worker-model keep-open set <on|off|inherit> [--bot <key>]',
+        '  worker-model setup set <inherit|run|skip|follow> [--bot <key>]',
         '  worker-model show [--json]',
         '  worker-model use <preset|agent [model] [effort]> [--bot <key>] [--today | --expires YYYY-MM-DD] [--note <text>]',
         '  worker-model default <preset|agent [model] [effort]> [--bot <key>] [--keep-override]',
@@ -646,12 +780,110 @@ export function runCli(argv) {
   if (cmd === 'flags') {
     const botId = resolveBotId(opts.bot)
     const { spec } = resolveEffective(cfg, botId, opts.fallback === true, today)
-    let out = formatFlags(spec)
-    if (opts['with-worktree']) {
+    const parts = [formatFlags(spec)]
+    if (opts['with-dispatch']) {
+      if (!opts.reuse) {
+        const wtFlag = formatWorktreeFlag(resolveWorktree(cfg, botId).policy)
+        if (wtFlag) parts.push(wtFlag)
+      }
+      const koFlag = formatKeepOpenFlag(resolveKeepOpen(cfg, botId).value)
+      if (koFlag) parts.push(koFlag)
+      if (!opts.reuse) {
+        const stFlag = formatSetupFlag(resolveSetup(cfg, botId).policy)
+        if (stFlag) parts.push(stFlag)
+      }
+    } else if (opts['with-worktree']) {
       const wtFlag = formatWorktreeFlag(resolveWorktree(cfg, botId).policy)
-      if (wtFlag) out = `${out} ${wtFlag}`
+      if (wtFlag) parts.push(wtFlag)
     }
-    process.stdout.write(`${out}\n`)
+    process.stdout.write(`${parts.join(' ')}\n`)
+    return 0
+  }
+
+  if (cmd === 'dispatch-flags') {
+    const botId = resolveBotId(opts.bot)
+    const parts = []
+    if (!opts.reuse) {
+      const wtFlag = formatWorktreeFlag(resolveWorktree(cfg, botId).policy)
+      if (wtFlag) parts.push(wtFlag)
+    }
+    const koFlag = formatKeepOpenFlag(resolveKeepOpen(cfg, botId).value)
+    if (koFlag) parts.push(koFlag)
+    if (!opts.reuse) {
+      const stFlag = formatSetupFlag(resolveSetup(cfg, botId).policy)
+      if (stFlag) parts.push(stFlag)
+    }
+    if (parts.length > 0) process.stdout.write(`${parts.join(' ')}\n`)
+    return 0
+  }
+
+  if (cmd === 'keep-open') {
+    if (positionals[0] !== 'set') {
+      const botId = resolveBotId(opts.bot)
+      const koFlag = formatKeepOpenFlag(resolveKeepOpen(cfg, botId).value)
+      if (koFlag) process.stdout.write(`${koFlag}\n`)
+      return 0
+    }
+    const raw = (positionals[1] || '').trim().toLowerCase()
+    if (raw === 'inherit') {
+      if (!opts.bot) throw new Error('keep-open set inherit requires --bot <key>.')
+      const botId = resolveBotId(opts.bot)
+      const entry = cfg.bots?.[botId]
+      if (entry && typeof entry === 'object') {
+        delete entry.keepOpen
+        if (!botEntryHasFields(entry)) delete cfg.bots[botId]
+      }
+      saveConfig(cfg, configPath)
+      process.stdout.write(`Cleared keep-open override for bot [${botId}]; now follows global.\n`)
+      return 0
+    }
+    const val = raw === 'on' || raw === 'true' ? true : raw === 'off' || raw === 'false' ? false : null
+    if (val === null) throw new Error('Invalid keep-open value. Expected: on, off, or inherit.')
+    if (opts.bot) {
+      const botId = resolveBotId(opts.bot)
+      cfg.bots[botId] = { ...(cfg.bots[botId] || {}), keepOpen: val }
+      saveConfig(cfg, configPath)
+      process.stdout.write(`Updated keep-open for bot [${botId}]: ${val ? 'on' : 'off'}\n`)
+    } else {
+      cfg.keepOpen = val
+      saveConfig(cfg, configPath)
+      process.stdout.write(`Updated global keep-open: ${val ? 'on' : 'off'}\n`)
+    }
+    return 0
+  }
+
+  if (cmd === 'setup') {
+    if (positionals[0] !== 'set') {
+      const botId = resolveBotId(opts.bot)
+      const stFlag = formatSetupFlag(resolveSetup(cfg, botId).policy)
+      if (stFlag) process.stdout.write(`${stFlag}\n`)
+      return 0
+    }
+    const raw = (positionals[1] || '').trim()
+    if (raw === 'follow') {
+      if (!opts.bot) throw new Error('setup set follow requires --bot <key>.')
+      const botId = resolveBotId(opts.bot)
+      const entry = cfg.bots?.[botId]
+      if (entry && typeof entry === 'object') {
+        delete entry.setup
+        if (!botEntryHasFields(entry)) delete cfg.bots[botId]
+      }
+      saveConfig(cfg, configPath)
+      process.stdout.write(`Cleared setup hook override for bot [${botId}]; now follows global.\n`)
+      return 0
+    }
+    const policy = parseSetupPolicy(raw)
+    if (!policy) throw new Error('Invalid setup policy. Expected: inherit, run, skip, or follow.')
+    if (opts.bot) {
+      const botId = resolveBotId(opts.bot)
+      cfg.bots[botId] = { ...(cfg.bots[botId] || {}), setup: policy }
+      saveConfig(cfg, configPath)
+      process.stdout.write(`Updated setup hook policy for bot [${botId}]: ${policy}\n`)
+    } else {
+      cfg.setup = policy
+      saveConfig(cfg, configPath)
+      process.stdout.write(`Updated global setup hook policy: ${policy}\n`)
+    }
     return 0
   }
 
@@ -664,7 +896,7 @@ export function runCli(argv) {
         const entry = cfg.bots?.[botId]
         if (entry && typeof entry === 'object') {
           delete entry.worktree
-          if (!entry.default && !entry.override && !entry.fallback) delete cfg.bots[botId]
+          if (!botEntryHasFields(entry)) delete cfg.bots[botId]
         }
         saveConfig(cfg, configPath)
         process.stdout.write(`Cleared worktree policy override for bot [${botId}]; now follows global.\n`)
@@ -694,6 +926,8 @@ export function runCli(argv) {
     const bots = discoverLocalBots().map((b) => {
       const { spec, source } = resolveEffective(cfg, b.id, false, today)
       const wt = resolveWorktree(cfg, b.id)
+      const ko = resolveKeepOpen(cfg, b.id)
+      const st = resolveSetup(cfg, b.id)
       return {
         id: b.id,
         name: b.name,
@@ -703,11 +937,19 @@ export function runCli(argv) {
         flags: formatFlags(spec),
         worktree: wt.policy,
         worktreeSource: wt.source,
-        worktreeFlag: formatWorktreeFlag(wt.policy)
+        worktreeFlag: formatWorktreeFlag(wt.policy),
+        keepOpen: ko.value,
+        keepOpenSource: ko.source,
+        keepOpenFlag: formatKeepOpenFlag(ko.value),
+        setup: st.policy,
+        setupSource: st.source,
+        setupFlag: formatSetupFlag(st.policy)
       }
     })
     const global = resolveEffective(cfg, null, false, today)
     const globalWt = resolveWorktree(cfg, null)
+    const globalKo = resolveKeepOpen(cfg, null)
+    const globalSt = resolveSetup(cfg, null)
     if (opts.json) {
       process.stdout.write(
         `${JSON.stringify(
@@ -720,6 +962,10 @@ export function runCli(argv) {
               flags: formatFlags(global.spec),
               worktree: globalWt.policy,
               worktreeFlag: formatWorktreeFlag(globalWt.policy),
+              keepOpen: globalKo.value,
+              keepOpenFlag: formatKeepOpenFlag(globalKo.value),
+              setup: globalSt.policy,
+              setupFlag: formatSetupFlag(globalSt.policy),
               default: cfg.default,
               override: cfg.override,
               fallback: cfg.fallback
@@ -741,10 +987,20 @@ export function runCli(argv) {
     if (cfg.override) {
       lines.push(`Override: ${formatSpecLabel(cfg.override)} (${isOverrideActive(cfg.override, today) ? 'active' : 'expired'})`)
     }
-    lines.push(`Fallback: ${formatSpecLabel(cfg.fallback)}`, `Worktree: ${globalWt.policy}`, '', 'Bots:')
+    lines.push(
+      `Fallback: ${formatSpecLabel(cfg.fallback)}`,
+      `Dispatch: worktree=${globalWt.policy} · keepOpen=${globalKo.value ? 'on' : 'off'} · setup=${globalSt.policy}`,
+      '',
+      'Bots:'
+    )
     for (const row of bots) {
-      const wtSuffix = row.worktreeSource === 'bot' ? ` · worktree=${row.worktree}` : ''
-      lines.push(`  - ${row.id.padEnd(10)} ${row.name.padEnd(12)} -> ${formatSpecLabel(row.effective)} [${row.source}]${wtSuffix}`)
+      const extras = [
+        row.worktreeSource === 'bot' ? `worktree=${row.worktree}` : '',
+        row.keepOpenSource === 'bot' ? `keepOpen=${row.keepOpen ? 'on' : 'off'}` : '',
+        row.setupSource === 'bot' ? `setup=${row.setup}` : ''
+      ].filter(Boolean)
+      const suffix = extras.length > 0 ? ` · ${extras.join(' · ')}` : ''
+      lines.push(`  - ${row.id.padEnd(10)} ${row.name.padEnd(12)} -> ${formatSpecLabel(row.effective)} [${row.source}]${suffix}`)
     }
     process.stdout.write(`${lines.join('\n')}\n`)
     return 0
@@ -805,7 +1061,7 @@ export function runCli(argv) {
       for (const [k, entry] of Object.entries(cfg.bots || {})) {
         if (!entry || typeof entry !== 'object') continue
         delete entry.override
-        if (!entry.default && !entry.fallback && !entry.worktree) delete cfg.bots[k]
+        if (!botEntryHasFields(entry)) delete cfg.bots[k]
       }
       saveConfig(cfg, configPath)
       process.stdout.write('Cleared global and all bot overrides.\n')
@@ -817,7 +1073,7 @@ export function runCli(argv) {
       if (entry && typeof entry === 'object') {
         delete entry.override
         if (opts.default) delete entry.default
-        if (!entry.default && !entry.override && !entry.fallback && !entry.worktree) delete cfg.bots[botId]
+        if (!botEntryHasFields(entry)) delete cfg.bots[botId]
       }
       saveConfig(cfg, configPath)
       process.stdout.write(`Cleared ${opts.default ? 'override and default' : 'override'} for bot [${botId}].\n`)

@@ -5,6 +5,7 @@ import type {
   LocalePref,
   QuotaPoolId,
   QuotaWindowKind,
+  SetupPolicy,
   SkillTargetId,
   WorktreePolicy
 } from './protocol.ts'
@@ -312,6 +313,7 @@ export function createDict(locale: Locale) {
     botClearedOverrideNotice: (name: string) => (zh ? `已清除 ${name} 的独立覆盖` : `Cleared override for ${name}`),
     botClearedDefaultNotice: (name: string) => (zh ? `${name} 已恢复跟随全员` : `${name} now follows global model`),
     botClearedWorktreeNotice: (name: string) => (zh ? `${name} 工作区挂载已恢复跟随全局` : `${name} worktree placement now follows global`),
+    botClearedDispatchNotice: (name: string) => (zh ? `${name} 派发策略已恢复跟随全局` : `${name} dispatch policies now follow global`),
     configureModel: zh ? '配置' : 'Config',
     soulTagManaged: zh ? 'SOUL 已接入' : 'SOUL synced',
     soulTagManagedTip: zh ? '已接入最新 SOUL.md 托管规则，点击前往接入中心管理' : 'Using latest managed SOUL.md rule; click to open Integration',
@@ -479,7 +481,123 @@ export function createDict(locale: Locale) {
               : 'Bot decides'
       return zh ? `${name} 新建工作区策略已设为：${label}` : `${name} worktree placement set to: ${label}`
     },
-    worktreeEnvLabel: zh ? '工作区策略' : 'Worktree flag',
+    worktreeEnvLabel: zh ? '派发策略' : 'Dispatch flags',
+    dispatchDefaultShort: zh ? '默认（不附加参数）' : 'Default (no extra flags)',
+
+    // Keep-open (--keep-open)
+    keepOpenLabel: zh ? '完工后保留现场 (--keep-open)' : 'Keep open after finish (--keep-open)',
+    keepOpenShort: zh ? '完工保留' : 'Keep open',
+    keepOpenAuto: zh ? '自动回收' : 'Auto-close',
+    keepOpenAutoCompact: zh ? '回收' : 'Auto',
+    keepOpenOn: zh ? '完工保留' : 'Keep open',
+    keepOpenOnCompact: zh ? '保留' : 'Keep',
+    keepOpenHint(on: boolean): string {
+      return on
+        ? zh
+          ? '派发子 Worker 默认附加 --keep-open，完工后保持工作区与终端打开，便于查看 diff 与复查。'
+          : 'Passes --keep-open so finished workers stay open for inspection instead of auto-closing.'
+        : zh
+          ? '不附加 --keep-open，由 Orca 默认在完工后自动回收子 Worker 终端。'
+          : 'Omits --keep-open so Orca auto-releases settled worker terminals.'
+    },
+    keepOpenHeroTip(on: boolean): string {
+      return zh
+        ? `子 Worker 完工后是否保留工作区/终端打开（当前：${on ? '--keep-open' : '自动回收'}）`
+        : `Keep worker workspace/terminal open after finish (currently: ${on ? '--keep-open' : 'auto-close'})`
+    },
+    keepOpenBotStatus(val: boolean, source: 'bot' | 'global'): string {
+      const label = val ? (zh ? '完工保留 (--keep-open)' : 'Keep open (--keep-open)') : zh ? '自动回收' : 'Auto-close'
+      return source === 'bot'
+        ? zh
+          ? `当前生效：${label}（该 Bot 独立设定）`
+          : `Active: ${label} (bot override)`
+        : zh
+          ? `当前生效：${label}（跟随全局）`
+          : `Active: ${label} (follows global)`
+    },
+    savedGlobalKeepOpenNotice: (on: boolean) =>
+      zh ? `全局完工保留策略已改为：${on ? '完工保留 (--keep-open)' : '自动回收'}` : `Global keep-open set to: ${on ? 'Keep open' : 'Auto-close'}`,
+    savedBotKeepOpenNotice: (name: string, val: boolean | null) =>
+      val === null
+        ? zh
+          ? `${name} 完工保留策略已恢复跟随全局`
+          : `${name} keep-open now follows global`
+        : zh
+          ? `${name} 完工保留策略已设为：${val ? '完工保留' : '自动回收'}`
+          : `${name} keep-open set to: ${val ? 'Keep open' : 'Auto-close'}`,
+
+    // Setup hook (--setup)
+    setupLabel: zh ? '新建工作区 Setup Hook (--setup)' : 'New worktree setup hook (--setup)',
+    setupShort: 'Hook',
+    setupBotLabel: zh ? '新建工作区 Hook' : 'Setup hook',
+    setupOption(policy: SetupPolicy, compact = false): string {
+      if (policy === 'run') return zh ? (compact ? '执行' : '始终执行') : 'Run'
+      if (policy === 'skip') return zh ? '跳过' : 'Skip'
+      return zh ? (compact ? '默认' : '跟随仓库') : compact ? 'Default' : 'Repo default'
+    },
+    setupHint(policy: SetupPolicy): string {
+      if (policy === 'run') {
+        return zh
+          ? '新建工作区传 --setup run，强制执行仓库定义的 setup hooks（如自动安装依赖）；复用已有工作区不重跑。'
+          : 'Passes --setup run for new worktrees to always run repo setup hooks (ignored when reusing a worktree).'
+      }
+      if (policy === 'skip') {
+        return zh
+          ? '新建工作区传 --setup skip，跳过耗时的仓库初始化 hooks（适合文档或纯审查任务）。'
+          : 'Passes --setup skip for new worktrees to skip repo setup hooks (fast for review/doc tasks).'
+      }
+      return zh ? '不强制指定 --setup，沿用各仓库自身配置。' : 'Follows each repository’s own setup hook policy.'
+    },
+    setupHeroTip(policy: SetupPolicy): string {
+      const flag = policy === 'inherit' ? 'inherit' : `--setup ${policy}`
+      return zh
+        ? `新建工作区时的仓库 Setup Hook 策略（当前：${flag}）；复用已有工作区时自动跳过`
+        : `Repository setup hook policy for new worktrees (${flag}); never reruns on reused worktrees`
+    },
+    setupBotStatus(policy: SetupPolicy, source: 'bot' | 'global'): string {
+      const label =
+        policy === 'run'
+          ? zh
+            ? '始终执行 (--setup run)'
+            : 'Always run (--setup run)'
+          : policy === 'skip'
+            ? zh
+              ? '跳过 (--setup skip)'
+              : 'Skip (--setup skip)'
+            : zh
+              ? '跟随仓库默认'
+              : 'Repo default'
+      return source === 'bot'
+        ? zh
+          ? `当前生效：${label}（该 Bot 独立设定）`
+          : `Active: ${label} (bot override)`
+        : zh
+          ? `当前生效：${label}（跟随全局）`
+          : `Active: ${label} (follows global)`
+    },
+    savedGlobalSetupNotice(policy: SetupPolicy): string {
+      const label = policy === 'run' ? (zh ? '始终执行' : 'Always run') : policy === 'skip' ? (zh ? '跳过' : 'Skip') : zh ? '跟随仓库' : 'Repo default'
+      return zh ? `全局 Setup Hook 策略已设为：${label}` : `Global setup hook set to: ${label}`
+    },
+    savedBotSetupNotice(name: string, policy: SetupPolicy | null): string {
+      if (!policy) return zh ? `${name} Setup Hook 策略已恢复跟随全局` : `${name} setup hook now follows global`
+      const label = policy === 'run' ? (zh ? '始终执行' : 'Always run') : policy === 'skip' ? (zh ? '跳过' : 'Skip') : zh ? '跟随仓库' : 'Repo default'
+      return zh ? `${name} Setup Hook 策略已设为：${label}` : `${name} setup hook set to: ${label}`
+    },
+
+    // Multi-account switcher
+    accountLabel: zh ? '账号' : 'Account',
+    accountSystemBadge: zh ? '系统' : 'Sys',
+    accountSwitchTip: (detail: string, pct: number | null, active: boolean) =>
+      active
+        ? zh
+          ? `当前使用账号：${detail}${pct !== null ? ` · 剩 ${Math.round(pct)}%` : ''}`
+          : `Active account: ${detail}${pct !== null ? ` · ${Math.round(pct)}% left` : ''}`
+        : zh
+          ? `点击切换到账号：${detail}${pct !== null ? ` · 剩 ${Math.round(pct)}%` : ''}`
+          : `Click to switch to: ${detail}${pct !== null ? ` · ${Math.round(pct)}% left` : ''}`,
+    accountSwitchedNotice: (provider: string, label: string) =>
+      zh ? `已切换 ${provider} 账号为 ${label}` : `Switched ${provider} account to ${label}`,
 
     // Settings: Defaults & Fallback
     secDefaults: zh ? '全局默认与回退' : 'Global Default & Fallback',

@@ -4,11 +4,15 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import {
   applyConfigAction,
   formatFlags,
+  formatKeepOpenFlag,
+  formatSetupFlag,
   formatWorktreeFlag,
   getConfigPath,
   isOverrideActive,
   loadConfig,
   resolveEffectiveForBot,
+  resolveKeepOpenForBot,
+  resolveSetupForBot,
   resolveWorktreeForBot,
   saveConfig,
   shortModelLabel,
@@ -40,12 +44,19 @@ import {
   type DiscoveredBotView,
   type Locale,
   type LocalePref,
+  type ProviderAccountsState,
   type QuotaProviderState,
   type QuotaState,
   type QuotaWindowKind,
   type RelayConfigView
 } from './protocol.ts'
-import { fetchAntigravityQuota, fetchCodexQuota, fetchRelayQuota, pendingProviders } from './quota.ts'
+import {
+  fetchAntigravityQuota,
+  fetchCodexQuotaAndAccounts,
+  fetchRelayQuota,
+  pendingProviders,
+  selectOrcaAccount
+} from './quota.ts'
 
 const STATUS_BAR_ID = 'active-model'
 const OPEN_COMMAND_ID = 'panel.open'
@@ -68,6 +79,7 @@ let watchTimer: ReturnType<typeof setTimeout> | null = null
 let quotaIntervalMinutes: number = DEFAULT_QUOTA_INTERVAL_MINUTES
 let relayView: RelayConfigView = { url: null, hasKey: false }
 let quotaState: QuotaState = { refreshing: false, providers: pendingProviders(false) }
+let accountsState: ProviderAccountsState = {}
 let quotaInFlight: Promise<void> | null = null
 let quotaTimer: ReturnType<typeof setInterval> | null = null
 let localePref: LocalePref = 'auto'
@@ -152,6 +164,8 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
   const botViews: DiscoveredBotView[] = rawBots.map((bot) => {
     const resolved = resolveEffectiveForBot(config, bot.key, today)
     const resolvedWt = resolveWorktreeForBot(config, bot.key)
+    const resolvedKo = resolveKeepOpenForBot(config, bot.key)
+    const resolvedSetup = resolveSetupForBot(config, bot.key)
     const botCfg = config.bots[bot.key]
     return {
       ...bot,
@@ -163,7 +177,13 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
       botOverrideActive: isOverrideActive(botCfg?.override, today),
       worktree: resolvedWt.policy,
       worktreeSource: resolvedWt.source,
-      botWorktree: botCfg?.worktree ?? null
+      botWorktree: botCfg?.worktree ?? null,
+      keepOpen: resolvedKo.value,
+      keepOpenSource: resolvedKo.source,
+      botKeepOpen: typeof botCfg?.keepOpen === 'boolean' ? botCfg.keepOpen : null,
+      setup: resolvedSetup.policy,
+      setupSource: resolvedSetup.source,
+      botSetup: botCfg?.setup ?? null
     }
   })
 
@@ -184,6 +204,11 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
     globalOverrideActive,
     globalWorktree: config.worktree,
     globalWorktreeFlag: formatWorktreeFlag(config.worktree),
+    globalKeepOpen: config.keepOpen,
+    globalKeepOpenFlag: formatKeepOpenFlag(config.keepOpen),
+    globalSetup: config.setup,
+    globalSetupFlag: formatSetupFlag(config.setup),
+    accounts: accountsState,
     fallbackFlags: formatFlags(config.fallback),
     bots: botViews,
     agents,
@@ -258,16 +283,18 @@ async function fetchRelay(orca: OrcaWorkerApi): Promise<QuotaProviderState> {
   return fetchRelayQuota(relayView.url, key)
 }
 
-/** 并行拉取 Antigravity、Codex 与中转站额度；进行中的刷新会被复用，不重复起进程。 */
+/** 并行拉取 Antigravity、Codex（含多账号状态）与中转站额度；进行中的刷新会被复用，不重复起进程。 */
 function refreshQuota(orca: OrcaWorkerApi): Promise<void> {
   if (quotaInFlight) return quotaInFlight
   quotaState = { ...quotaState, refreshing: true }
   void publish(orca).catch((err) => orca.log(`额度刷新状态推送失败: ${String(err)}`))
-  quotaInFlight = Promise.all([fetchAntigravityQuota(), fetchCodexQuota(), fetchRelay(orca)])
-    .then(async (providers) => {
+  quotaInFlight = Promise.all([fetchAntigravityQuota(), fetchCodexQuotaAndAccounts(), fetchRelay(orca)])
+    .then(async ([agy, codexRes, relay]) => {
+      const providers = [agy, codexRes.codex, relay]
       for (const p of providers) {
         if (p.status === 'error') orca.log(`${p.name} 额度获取失败: ${p.error ?? '未知错误'}`)
       }
+      accountsState = codexRes.accounts
       quotaState = { refreshing: false, providers }
       await publish(orca)
     })
@@ -382,6 +409,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   quotaIntervalMinutes = DEFAULT_QUOTA_INTERVAL_MINUTES
   relayView = { url: null, hasKey: false }
   quotaState = { refreshing: false, providers: pendingProviders(false) }
+  accountsState = {}
   localePref = 'auto'
   detectedLocale = detectSystemLocale()
   pluginVersion = getPluginVersion()
@@ -544,6 +572,27 @@ export default function activate(orca: OrcaWorkerApi): void {
     return publish(orca, true)
   })
 
+  orca.panels.handle('account.select', async (input) => {
+    if (input.agent !== 'codex' && input.agent !== 'claude' && input.agent !== 'antigravity') {
+      throw invalidParams('不支持的账号提供方')
+    }
+    const account = input.account?.trim()
+    if (!account) throw invalidParams('缺少账号标识')
+    await selectOrcaAccount(input.agent, account)
+    orca.log(`已将 ${input.agent} 切换为账号 ${account}`)
+    // 立刻拉取最新账号与 Codex 额度，再触发全量额度刷新（如 Antigravity 切换后同步新账号额度）
+    const latest = await fetchCodexQuotaAndAccounts()
+    accountsState = latest.accounts
+    quotaState = {
+      ...quotaState,
+      providers: quotaState.providers.map((p) => (p.id === 'codex' ? latest.codex : p))
+    }
+    if (input.agent === 'antigravity') {
+      void refreshQuota(orca)
+    }
+    return publish(orca)
+  })
+
   orca.panels.handle('update.ack', async () => {
     if (initStoragePromise) await initStoragePromise
     await orca.storage.set(LAST_SEEN_VERSION_KEY, pluginVersion)
@@ -615,4 +664,5 @@ export function deactivate(): void {
   updatedFromVersion = null
   mcpRuntimeUpdated = false
   quotaState = { refreshing: false, providers: pendingProviders(false) }
+  accountsState = {}
 }
