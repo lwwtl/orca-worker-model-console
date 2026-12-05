@@ -312,7 +312,7 @@ export function createDict(locale: Locale) {
     botClearedOverrideNotice: (name: string) => (zh ? `已清除 ${name} 的独立覆盖` : `Cleared override for ${name}`),
     botClearedDefaultNotice: (name: string) => (zh ? `${name} 已恢复跟随全员` : `${name} now follows global model`),
     botClearedWorktreeNotice: (name: string) => (zh ? `${name} 工作区挂载已恢复跟随全局` : `${name} worktree placement now follows global`),
-    configureModel: zh ? '设模型' : 'Model',
+    configureModel: zh ? '配置' : 'Config',
     soulTagManaged: zh ? 'SOUL 已接入' : 'SOUL synced',
     soulTagManagedTip: zh ? '已接入最新 SOUL.md 托管规则，点击前往接入中心管理' : 'Using latest managed SOUL.md rule; click to open Integration',
     soulTagUpgrade: zh ? 'SOUL 可升级' : 'SOUL update',
@@ -397,23 +397,20 @@ export function createDict(locale: Locale) {
 
     // Worktree placement (--worktree)
     worktreeLabel: zh ? '新建工作区挂载位置 (--worktree)' : 'New worktree placement (--worktree)',
+    worktreeShortLabel: zh ? '新建工作区' : 'New worktree',
     worktreeBotLabel: zh ? '新建工作区挂载' : 'New worktree placement',
     worktreeInherit: zh ? '跟随全局' : 'Global',
+    worktreeBotCustomCount: (n: number) => (zh ? `${n} Bot 独立` : `${n} bot custom`),
     worktreeOption(policy: WorktreePolicy, compact = false): string {
-      if (policy === 'new-child') return zh ? (compact ? 'Bot 下' : '挂在 Bot 下') : compact ? 'Bot child' : 'Under Bot'
+      if (policy === 'new-child') return zh ? (compact ? 'Bot 下' : '挂在 Bot 下') : compact ? 'Under Bot' : 'Under Bot'
       if (policy === 'new-top-level') return zh ? (compact ? '项目根' : '挂在项目根下') : compact ? 'Repo root' : 'Repo root'
       return zh ? (compact ? '自选' : '由 Bot 自选') : compact ? 'Auto' : 'Bot decides'
-    },
-    worktreeHeroBadge(policy: WorktreePolicy): string {
-      if (policy === 'new-child') return zh ? '工作区：挂在 Bot 下' : 'Worktree: Under Bot'
-      if (policy === 'new-top-level') return zh ? '工作区：项目根下' : 'Worktree: Repo root'
-      return zh ? '工作区：由 Bot 自选' : 'Worktree: Auto'
     },
     worktreeHeroTip(policy: WorktreePolicy): string {
       const flag = policy === 'auto' ? 'auto' : `--worktree ${policy}`
       return zh
-        ? `新建子 Worker 工作区默认策略（${flag}），点击前往「设置 → 模型」调整`
-        : `Default new-worktree placement (${flag}); click to adjust in Settings → Models`
+        ? `派发子 Worker 新建工作区时的挂载位置（当前：${flag}）；复用已有工作区时仍自动跟随原位置`
+        : `Where newly created sub-worker worktrees attach (${flag}); reusing an existing workspace keeps its location`
     },
     worktreeHint(policy: WorktreePolicy): string {
       if (policy === 'new-child') {

@@ -517,7 +517,9 @@ const ICON = {
   star: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 14.9 8.9 21.4 9.8 16.7 14.4 17.8 20.9 12 17.8 6.2 20.9 7.3 14.4 2.6 9.8 9.1 8.9 12 3"/></svg>',
   starFilled:
     '<svg viewBox="0 0 24 24" fill="currentColor" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3 14.9 8.9 21.4 9.8 16.7 14.4 17.8 20.9 12 17.8 6.2 20.9 7.3 14.4 2.6 9.8 9.1 8.9 12 3"/></svg>',
-  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>'
+  edit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>',
+  branch:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="8" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M18 10.5c0 4-3 5-12 5"/></svg>'
 }
 
 // ───────────────────────── 小部件 ─────────────────────────
@@ -776,26 +778,37 @@ function mainCard(snap: DashboardSnapshot, d: Dict): string {
     ? `<div class="hero-quota"><b class="lvl-txt ${lvlClass(l === 'ok' ? 'ok' : l)}">${esc(headline)}</b><span>${esc(d.heroQuotaLabel(isMoneyOnly))}</span></div>`
     : ''
 
-  const worktreePill =
-    snap.globalWorktree !== 'auto'
-      ? `<button type="button" class="tag line" data-act="open-worktree-sec" title="${esc(d.worktreeHeroTip(snap.globalWorktree))}">${esc(d.worktreeHeroBadge(snap.globalWorktree))}</button>`
-      : ''
+  const botCustomWtCount = snap.bots.filter((b) => b.online && b.botWorktree !== null).length
+  const worktreeFoot = `<div class="main-foot" title="${esc(d.worktreeHeroTip(snap.globalWorktree))}">
+    <div class="row">
+      <span class="main-foot-lbl">${ICON.branch}${esc(d.worktreeShortLabel)}</span>
+      ${botCustomWtCount > 0 ? `<button type="button" class="tag line" data-act="jump-bots">${esc(d.worktreeBotCustomCount(botCustomWtCount))}</button>` : ''}
+    </div>
+    <div class="seg-ctl compact" role="radiogroup" aria-label="${esc(d.worktreeLabel)}">${(['auto', 'new-child', 'new-top-level'] as const)
+      .map(
+        (p) =>
+          `<button type="button" role="radio" class="${snap.globalWorktree === p ? 'on' : ''}" data-act="global-worktree" data-value="${p}" aria-checked="${snap.globalWorktree === p}"${attrs({ disabled: ui.busy })}>${esc(d.worktreeOption(p, true))}</button>`
+      )
+      .join('')}</div>
+  </div>`
 
   return `<section class="main enter ${snap.globalOverrideActive ? 'override' : ''}" data-key="main" style="--i:0">
-    <div class="grow">
-      <small>${esc(`${d.allBots} · ${scope} · ${d.followingCount(following)}`)}</small>
-      <div class="row wrap"><span class="title">${esc(modelTitle(eff, snap.agents))}</span>${eff.effort ? `<span class="tag ${snap.globalOverrideActive ? 'hot' : ''}">${esc(eff.effort)}</span>` : ''}</div>
-      <div class="row wrap meta-row">
-        <span class="tag line">${esc(sourceName)}</span>
-        ${worktreePill}
+    <div class="main-top">
+      <div class="grow">
+        <small>${esc(`${d.allBots} · ${scope} · ${d.followingCount(following)}`)}</small>
+        <div class="row wrap"><span class="title">${esc(modelTitle(eff, snap.agents))}</span>${eff.effort ? `<span class="tag ${snap.globalOverrideActive ? 'hot' : ''}">${esc(eff.effort)}</span>` : ''}</div>
+        <div class="row wrap meta-row">
+          <span class="tag line">${esc(sourceName)}</span>
+        </div>
+        ${snap.globalOverrideActive && eff.note ? `<div class="note">${esc(d.notePrefix(eff.note))}</div>` : ''}
       </div>
-      ${snap.globalOverrideActive && eff.note ? `<div class="note">${esc(d.notePrefix(eff.note))}</div>` : ''}
+      ${
+        quotaBlock || snap.globalOverrideActive
+          ? `<div class="hero-side">${quotaBlock}${snap.globalOverrideActive ? button(d.restoreDefault, 'clear-global', { cls: 'outline', disabled: ui.busy }) : ''}</div>`
+          : ''
+      }
     </div>
-    ${
-      quotaBlock || snap.globalOverrideActive
-        ? `<div class="hero-side">${quotaBlock}${snap.globalOverrideActive ? button(d.restoreDefault, 'clear-global', { cls: 'outline', disabled: ui.busy }) : ''}</div>`
-        : ''
-    }
+    ${worktreeFoot}
   </section>`
 }
 
@@ -1126,7 +1139,7 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
         ? `<button type="button" class="tag hot" data-act="open-soul-sec" title="${esc(d.soulTagUpgradeTip)}">${esc(d.soulTagUpgrade)}</button>`
         : ''
   const botWtTag = bot.botWorktree
-    ? `<span class="tag line" title="${esc(d.worktreeBotStatus(bot.worktree, bot.worktreeSource))}">${esc(d.worktreeOption(bot.botWorktree, true))}</span>`
+    ? `<span class="tag line" title="${esc(d.worktreeBotStatus(bot.worktree, bot.worktreeSource))}">${ICON.branch}${esc(d.worktreeOption(bot.botWorktree, true))}</span>`
     : ''
 
   const wtChoice = bot.botWorktree ?? 'inherit'
@@ -1221,7 +1234,7 @@ function botsSection(snap: DashboardSnapshot, d: Dict): string {
           .join('')}</div></div>`
       : ''
 
-  return `<section class="stack enter" data-key="bots" style="--i:6">
+  return `<section class="stack enter" data-key="bots" id="bots-section" style="--i:6">
     <div class="row between wrap">
       <div class="row">
         <span class="section-title">${esc(d.botsTitle)}</span>
@@ -1811,6 +1824,10 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
     void card.offsetWidth
     card.classList.add('flash')
   },
+  'jump-bots': () => {
+    const sec = document.getElementById('bots-section')
+    if (sec) sec.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+  },
   'open-settings': () => openSettings(),
   'close-settings': () => {
     ui.page = 'dashboard'
@@ -1829,7 +1846,6 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
   'open-integration-sec': () => openSettings('integration'),
   'open-soul-sec': () => openSettings('integration', 'set-soul-card'),
   'open-groups-sec': () => openSettings('models'),
-  'open-worktree-sec': () => openSettings('models', 'set-worktree-row'),
   'open-group-add': (el, snap) => {
     const groupId = el.dataset.group ?? ''
     if (!groupId || !snap) return

@@ -183,13 +183,25 @@ small, .mut { color: var(--mut); }
 
 /* ───────── 主卡 ───────── */
 .main {
-  display: flex; align-items: center; justify-content: space-between; gap: 12px;
-  padding: 12px 13px; border-radius: 12px; background: var(--main); border: 1px solid var(--bd);
+  display: flex; flex-direction: column; gap: 9px;
+  padding: 12px 13px 10px; border-radius: 12px; background: var(--main); border: 1px solid var(--bd);
   transition: background-color 0.3s var(--ease), border-color 0.3s var(--ease);
 }
 [data-skin='mist'] .main { background: transparent; }
 [data-skin='warm'] .main { background: var(--card); border-color: color-mix(in srgb, var(--warn) 55%, var(--bd)); }
 .main.override { background: color-mix(in srgb, var(--warn) 20%, var(--card)); border-color: var(--warn); }
+.main-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.main-foot {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  padding-top: 8px; border-top: 1px solid color-mix(in srgb, var(--bd) 65%, transparent);
+}
+.main-foot-lbl {
+  display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; color: var(--mut); white-space: nowrap;
+}
+.main-foot-lbl svg { width: 13px; height: 13px; opacity: 0.85; flex: none; }
+.seg-ctl.compact { flex: none; padding: 2px; }
+.seg-ctl.compact button { flex: 0 0 auto; height: 22px; padding: 0 8px; font-size: 11px; }
+.seg-ctl.compact button.on { border: 1px solid color-mix(in srgb, var(--bd) 65%, transparent); }
 .main small { display: block; font-size: 11.5px; }
 .main .title { font-size: 17px; font-weight: 650; line-height: 1.3; letter-spacing: 0.005em; }
 .main .meta-row { margin-top: 4px; }
@@ -204,6 +216,7 @@ small, .mut { color: var(--mut); }
   font-variant-numeric: tabular-nums;
   transition: background-color 0.25s var(--ease), color 0.25s var(--ease), border-color 0.25s var(--ease);
 }
+.tag svg { width: 10.5px; height: 10.5px; opacity: 0.8; flex: none; }
 .tag.acc-pill { background: color-mix(in srgb, var(--acc) 22%, var(--card)); color: var(--fg); border: 1px solid color-mix(in srgb, var(--acc) 38%, transparent); font-weight: 600; }
 .tag.active-pill { background: var(--acc); color: var(--on); font-weight: 600; padding: 0 7px 0 6px; }
 .tag.bot-pill { background: color-mix(in srgb, var(--warn) 30%, var(--card)); color: var(--warn-fg); border: 1px solid color-mix(in srgb, var(--warn) 50%, transparent); font-weight: 550; }
