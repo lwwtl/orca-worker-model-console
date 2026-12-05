@@ -39,7 +39,8 @@
 
 ## 核心能力
 
-- **按额度池直观切模型**：实时展示 **Antigravity**（Gemini / Claude &amp; GPT 池，来自 `agy usage`）、**Codex**（来自 `orca account list`）与 **Claude Code 中转站**（兼容 sub2api `GET <url>/v1/usage`）的剩余额度与重置时间；总览磁贴与活跃池卡三级视觉高亮，一眼看清当前消耗哪个池子。
+- **按额度池直观切模型与多账号一键切换**：实时展示 **Antigravity**（Gemini / Claude &amp; GPT 池，来自 `agy usage`）、**Codex**（来自 `orca account list`）与 **Claude Code 中转站**（兼容 sub2api `GET <url>/v1/usage`）的剩余额度与重置时间；同一提供方检测到 ≥2 个 Orca 账号时，池卡内自动露出多账号切换条与各自剩余额度，点击即可切号。
+- **子 Worker 派发策略总控（`--worktree` / `--keep-open` / `--setup`）**：在首页总控主卡底栏或单 Bot 编辑器即可一键设置新建工作区挂载位置（`自选` / `挂在 Bot 下` / `挂在项目根下`）、完工后是否保留现场（`--keep-open`）及仓库 Setup Hook 策略（`跟随仓库` / `执行` / `跳过`）；MCP 返回区分 `startFlags`（新建工作区）与 `reuseFlags`（复用已有工作区时安全保持 `--worktree id:<id>`）。
 - **池内模型置顶与跨池自定义场景分组**：支持在任意额度池内星标置顶常用模型到池卡首屏；支持按任务场景创建跨池自定义分组（如「重度重构」「日常轻量」），一屏对比各池余量并就地切换。
 - **清晰的四态切换语义**：
   - **仅今日（Today）**：当日生效，次日自动恢复默认；
@@ -97,8 +98,12 @@ orca plugin install lwwtl/orca-worker-model-console
 在「设置 → 接入」安装托管版 CLI 后，也可在终端直接使用：
 
 ```sh
-worker-model flags --bot my-bot
+worker-model flags --bot my-bot --with-dispatch
+worker-model flags --bot my-bot --with-dispatch --reuse
 worker-model flags --bot my-bot --fallback
+worker-model worktree set new-child
+worker-model keep-open set on
+worker-model setup set skip --bot reviewer
 worker-model show --json
 worker-model use claude claude-opus-4-5 high --today --note "重构"
 worker-model default antigravity gemini-2.5-pro high

@@ -2,6 +2,17 @@
 
 All notable changes to **Worker Model Console** are documented in this file.
 
+## [1.2.0] - 2026-12-05
+
+### Added
+- **Sub-Worker Dispatch Policies (`--worktree`, `--keep-open`, `--setup`)**: Configure global and per-Bot defaults for new worktree placement (`auto` / `new-child` / `new-top-level`), keep-open after finish (`--keep-open`), and new-worktree setup hooks (`inherit` / `run` / `skip`) directly from the dashboard hero card footer, Bot editor, or **Settings → Models**.
+- **Pool-Level Multi-Account Switcher**: Automatically detects providers with 2+ Orca accounts (Codex, Claude, Antigravity) via `orca account list`, displays each account's remaining quota inline in the pool card, and switches accounts in one click (`orca account select`) with automatic background quota settling.
+- **MCP & CLI Dispatch Support (Managed Rules v3)**: `resolve_worker_model` now returns `startFlags` (for new worktrees) and `reuseFlags` (safe for reusing `--worktree id:<existing>` without clobbering worktree/setup flags); `set_worker_model` and CLI (`--with-dispatch`, `--reuse`, `worktree`, `keep-open`, `setup`) support full policy control.
+
+### Fixed
+- Fixed `input: Invalid input` error when applying model overrides without an explicit expiry date or note (strips `undefined` keys before strict Orca JSON-RPC validation).
+- Fixed Codex quota showing an error immediately after switching accounts when Orca reports transient `status: "fetching"`.
+
 ## [1.1.0] - 2026-12-04
 
 ### Added

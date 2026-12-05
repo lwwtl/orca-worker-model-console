@@ -39,7 +39,8 @@ When running multiple Orca Bots that dispatch sub-workers (`orca orchestration w
 
 ## Key Features
 
-- **Live Quota-Pool Switching**: Tracks remaining quota windows and reset times across **Antigravity** (Gemini &amp; Claude/GPT pools via `agy usage`), **Codex** (via `orca account list`), and **Claude Code API Relays** (any sub2api-compatible `GET <url>/v1/usage` endpoint). Highlights the active pool in both the overview tiles and pool cards.
+- **Live Quota-Pool Switching &amp; Multi-Account Switcher**: Tracks remaining quota windows and reset times across **Antigravity** (Gemini &amp; Claude/GPT pools via `agy usage`), **Codex** (via `orca account list`), and **Claude Code API Relays** (any sub2api-compatible `GET <url>/v1/usage` endpoint). When a provider has 2+ accounts in Orca, an inline account switcher appears right inside the pool card with per-account remaining quotas.
+- **Sub-Worker Dispatch Policies (`--worktree`, `--keep-open`, `--setup`)**: Control where newly created sub-worker worktrees attach (`auto`, `new-child` under the triggering Bot, or `new-top-level` under the repo root), whether finished workers stay open (`--keep-open`), and whether repo setup hooks run (`inherit` / `run` / `skip`) — right from the dashboard hero card or per Bot, with safe `startFlags` / `reuseFlags` separation so existing worktrees keep `--worktree id:<existing>`.
 - **Pin Models &amp; Custom Model Groups**: Star-pin your favorite models to the front of any pool card, or create cross-pool scenario groups (e.g. *Heavy Refactor*, *Daily Fast*) to compare quotas and switch models in one view.
 - **Clear 4-Mode Scope Semantics**:
   - **Today** — overrides until the end of today, auto-restores tomorrow.
@@ -97,8 +98,12 @@ Once enabled, the `worker-model` MCP server exposes four tools directly to your 
 If you install the managed CLI wrapper from **Settings → Setup**, you can also use:
 
 ```sh
-worker-model flags --bot my-bot
+worker-model flags --bot my-bot --with-dispatch
+worker-model flags --bot my-bot --with-dispatch --reuse
 worker-model flags --bot my-bot --fallback
+worker-model worktree set new-child
+worker-model keep-open set on
+worker-model setup set skip --bot reviewer
 worker-model show --json
 worker-model use claude claude-opus-4-5 high --today --note "refactor"
 worker-model default antigravity gemini-2.5-pro high
