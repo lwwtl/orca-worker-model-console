@@ -3,7 +3,7 @@
   "manifestVersion": 2,
   "id": "worker-model",
   "name": "Worker Model Console",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "Quota-aware visual console for Orca Bot sub-worker models, with custom model groups, a zero-dependency built-in MCP server, managed Skill/SOUL routing, and bilingual EN/ZH UI.",
   "license": "MIT",
   "author": {

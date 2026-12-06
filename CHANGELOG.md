@@ -2,6 +2,13 @@
 
 All notable changes to **Worker Model Console** are documented in this file.
 
+## [1.2.2] - 2026-12-06
+
+### Fixed
+- **Windows Orca CLI resolution**: Prefer the host-bundled native CLI (`resources\bin\orca.exe` on Windows, `Contents/Resources/bin/orca` on macOS, `resources/bin/orca` on Linux) and run child CLI commands with `windowsHide: true` and a safe working directory outside the Electron app root, preventing Windows plugin workers from resolving bare `orca` to `.\Orca.exe` under `ELECTRON_RUN_AS_NODE=1` (which broke Codex quota polling, multi-account discovery, and live Bot/Agent discovery).
+- **Windows `agy` lookup & stderr diagnostics**: Added `%LOCALAPPDATA%\agy\bin\agy.exe` detection on Windows and improved multi-line stderr summarization so Node.js stack traces surface the actual `Error:` message instead of the trailing `Node.js v24.x.x` footer.
+- **Empty `seenModels` baseline**: Avoid marking initial models as `NEW` when a prior discovery stored an empty `seenModels` map.
+
 ## [1.2.1] - 2026-12-05
 
 ### Fixed
