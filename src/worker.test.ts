@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { applyConfigAction, buildInitialConfig, DEFAULT_CONFIG, formatFlags, resolveEffectiveForBot } from './config.ts'
+import { extractStderrSummary, resolveAgyBin, resolveOrcaBin } from './cli-exec.ts'
 import {
   botDefaultShadowed,
   botHasOwnSetting,
@@ -692,6 +693,117 @@ test('global and per-bot worktree placement policy across config, worker, MCP, a
     assert.equal(isCodexRateLimitFetching({ rateLimits: { codex: { status: 'fetching' } } }), true)
     assert.equal(isCodexRateLimitFetching({ rateLimits: { codex: { status: 'ok' } } }), false)
 
+    await worker.deactivate()
+  })
+})
+
+test('resolveOrcaBin / resolveAgyBin and stderr summary handle Windows packaged Electron host safely', () => {
+  const winFiles = new Set([
+    'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+    'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe',
+    'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.cmd',
+    'C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe'
+  ])
+  const winExists = (p: string) => winFiles.has(p)
+
+  // Packaged Windows Electron plugin worker must resolve bundled resources\bin\orca.exe, never .\Orca.exe
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'win32',
+      env: { PATH: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca;C:\\Windows\\System32' },
+      execPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+      exists: winExists
+    }),
+    'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+  )
+
+  // When running under system node.exe, skip app root containing Orca.exe and pick resources\bin\orca.exe from PATH
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'win32',
+      env: {
+        PATH: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca;C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\resources\\bin'
+      },
+      execPath: 'C:\\Program Files\\nodejs\\node.exe',
+      exists: (p) => winFiles.has(p) || p === 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\orca.exe'
+    }),
+    'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\resources\\bin\\orca.exe'
+  )
+
+  // macOS packaged Electron worker resolves Contents/Resources/bin/orca
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'darwin',
+      env: {},
+      execPath: '/Applications/Orca.app/Contents/MacOS/Orca',
+      exists: (p) => p === '/Applications/Orca.app/Contents/Resources/bin/orca'
+    }),
+    '/Applications/Orca.app/Contents/Resources/bin/orca'
+  )
+
+  // Explicit ORCA_CLI_COMMAND always wins
+  assert.equal(
+    resolveOrcaBin({
+      platform: 'win32',
+      env: { ORCA_CLI_COMMAND: 'C:\\custom\\orca.exe' },
+      execPath: 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\Orca.exe',
+      exists: winExists
+    }),
+    'C:\\custom\\orca.exe'
+  )
+
+  // Windows agy lookup checks %LOCALAPPDATA%\agy\bin\agy.exe
+  assert.equal(
+    resolveAgyBin({
+      platform: 'win32',
+      env: { LOCALAPPDATA: 'C:\\Users\\demo\\AppData\\Local' },
+      home: 'C:\\Users\\demo',
+      exists: winExists
+    }),
+    'C:\\Users\\demo\\AppData\\Local\\agy\\bin\\agy.exe'
+  )
+
+  // Multi-line Node.js crash stderr extracts the real Error line instead of trailing "Node.js v24.x.x"
+  const nodeCrash = [
+    'node:internal/modules/cjs/loader:1575',
+    '  throw err;',
+    '  ^',
+    '',
+    "Error: Cannot find module 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\account'",
+    '    at Module._resolveFilename (node:internal/modules/cjs/loader:1571:15)',
+    '    at node:internal/main/run_main_module:33:47 {',
+    "  code: 'MODULE_NOT_FOUND',",
+    '  requireStack: []',
+    '}',
+    '',
+    'Node.js v24.22.3'
+  ].join('\r\n')
+  assert.equal(
+    extractStderrSummary(nodeCrash),
+    "Error: Cannot find module 'C:\\Users\\demo\\AppData\\Local\\Programs\\orca\\account'"
+  )
+  assert.equal(extractStderrSummary('Connecting...\nDaemon is not running\n'), 'Daemon is not running')
+})
+
+test('empty seenModels baseline does not mark initial discovered models as new', async () => {
+  await withIsolatedEnv(async ({ home }) => {
+    const claudeDir = join(home, '.claude')
+    mkdirSync(claudeDir, { recursive: true })
+    writeFileSync(
+      join(claudeDir, 'settings.json'),
+      JSON.stringify({
+        modelPicker: { options: [{ model: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' }] }
+      })
+    )
+
+    // Pre-populate storage with empty seenModels (as if an earlier discovery found 0 models)
+    const host = mockHost({ storage: { seenModels: {} } })
+    const worker = await mountWorker(main, { host })
+    const snap = await worker.request('state.get')
+    const claude = snap.agents.find((a) => a.id === 'claude')
+    if (claude && claude.models.length > 0) {
+      assert.equal(claude.models.every((m) => !m.isNew), true)
+    }
     await worker.deactivate()
   })
 })

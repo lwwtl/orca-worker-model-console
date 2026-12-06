@@ -1,14 +1,11 @@
-import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
-import { promisify } from 'node:util'
 import { zstdDecompressSync } from 'node:zlib'
+import { execCliFile, resolveOrcaBin } from './cli-exec.ts'
 import { getOrcaHome, getUserHome } from './config.ts'
 import { inspectBotSoulContent } from './integration.ts'
 import type { BotSoulStatus, DiscoveredAgent, DiscoveredModel, EffortOption } from './protocol.ts'
-
-const execFileAsync = promisify(execFile)
 
 export type RawDiscoveredBot = {
   key: string
@@ -39,14 +36,10 @@ function getModelCatalogDbPath(): string {
   return process.env.ORCA_MODEL_CATALOG_DB?.trim() || join(getOrcaAppSupportDir(), 'agent-model-catalog.db')
 }
 
-function resolveOrcaBin(): string {
-  return process.env.ORCA_CLI_COMMAND?.trim() || 'orca'
-}
-
 async function runOrcaJson(args: string[], timeoutMs = 5000): Promise<Record<string, unknown> | null> {
   if (process.env.ORCA_WORKER_MODEL_OFFLINE === '1') return null
   try {
-    const { stdout } = await execFileAsync(resolveOrcaBin(), [...args, '--json'], {
+    const { stdout } = await execCliFile(resolveOrcaBin(), [...args, '--json'], {
       timeout: timeoutMs,
       maxBuffer: 4 * 1024 * 1024
     })
@@ -451,7 +444,7 @@ export async function openPluginPanel(signal?: AbortSignal): Promise<void> {
       pluginKey = String(best.pluginKey || best.id || pluginKey)
     }
   }
-  await execFileAsync(resolveOrcaBin(), ['plugin', 'open', pluginKey, '--panel', 'worker-model'], {
+  await execCliFile(resolveOrcaBin(), ['plugin', 'open', pluginKey, '--panel', 'worker-model'], {
     signal,
     timeout: 5000
   })

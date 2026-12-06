@@ -6,6 +6,7 @@ Orca `trusted-worker` + HTML 面板插件：可视化管理 `~/.orca/worker-mode
 - `orca-plugin.json`：插件清单（面板 `worker-model`、状态栏项 `active-model`、命令 `panel.open`、内置 MCP Server `worker-model`）。
 - `src/protocol.ts`：面板与 Worker 之间的强类型 RPC、事件契约与额度池映射纯函数。
 - `src/config.ts`：`~/.orca/worker-model.json` 读写、首次动态初始化、四级优先级解析与参数格式化。
+- `src/cli-exec.ts`：跨平台 `orca` / `agy` CLI 路径解析、安全子进程封装（`windowsHide` / 隔离 `cwd`）与 stderr 摘要提取。
 - `src/discovery.ts`：自动发现 Orca Bots、已安装 Agents 与 `agent-model-catalog.db` 实时模型目录。
 - `src/quota.ts`：Antigravity（`agy usage`）、Codex（`orca account list`）与中转站（`/v1/usage`）额度采集。
 - `src/mcp.mjs`：零依赖、Node >= 18 纯 ESM，既是标准 stdio MCP Server 又是完整兼容的 `worker-model` CLI（插件启动时自动同步至 `~/.orca/worker-model/mcp.mjs`）。

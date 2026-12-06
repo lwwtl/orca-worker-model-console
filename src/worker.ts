@@ -111,10 +111,12 @@ function parseLocalePref(raw: unknown): LocalePref {
  */
 async function markNewModels(orca: OrcaWorkerApi, agents: DiscoveredAgent[]): Promise<DiscoveredAgent[]> {
   const stored = await orca.storage.get(SEEN_MODELS_KEY)
-  const firstRun = !stored || typeof stored !== 'object' || Array.isArray(stored)
-  const seen: Record<string, number> = firstRun ? {} : { ...(stored as Record<string, number>) }
+  const storedRecord =
+    stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as Record<string, number>) : null
+  const firstRun = !storedRecord || Object.keys(storedRecord).length === 0
+  const seen: Record<string, number> = firstRun ? {} : { ...storedRecord }
   const now = Date.now()
-  let changed = firstRun
+  let changed = false
   const marked = agents.map((agent) => ({
     ...agent,
     models: agent.models.map((model) => {
@@ -127,7 +129,7 @@ async function markNewModels(orca: OrcaWorkerApi, agents: DiscoveredAgent[]): Pr
       return at > 0 && now - at < NEW_MODEL_WINDOW_MS ? { ...model, isNew: true } : model
     })
   }))
-  if (changed) await orca.storage.set(SEEN_MODELS_KEY, seen)
+  if (changed && Object.keys(seen).length > 0) await orca.storage.set(SEEN_MODELS_KEY, seen)
   return marked
 }
 

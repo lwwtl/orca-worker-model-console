@@ -1,10 +1,6 @@
 // 额度采集：Antigravity 读 `agy usage --json`，Codex 读 Orca 自带的 `orca account list --json`，
 // Claude Code 中转站（sub2api）读 `GET <url>/v1/usage`。
-import { execFile } from 'node:child_process'
-import { existsSync } from 'node:fs'
-import { join } from 'node:path'
-import { promisify } from 'node:util'
-import { getUserHome } from './config.ts'
+import { execCliFile, extractStderrSummary, resolveAgyBin, resolveOrcaBin } from './cli-exec.ts'
 import type {
   AccountProviderId,
   ManagedAccountView,
@@ -15,8 +11,6 @@ import type {
   QuotaWindow,
   QuotaWindowKind
 } from './protocol.ts'
-
-const execFileAsync = promisify(execFile)
 
 const AGY_TIMEOUT_MS = 60_000
 const ORCA_TIMEOUT_MS = 10_000
@@ -38,17 +32,6 @@ export function pendingProviders(relayConfigured: boolean): QuotaProviderState[]
   ]
 }
 
-function resolveAgyBin(): string {
-  const fromEnv = process.env.AGY_COMMAND?.trim()
-  if (fromEnv) return fromEnv
-  const installed = join(getUserHome(), '.local', 'bin', 'agy')
-  return existsSync(installed) ? installed : 'agy'
-}
-
-function resolveOrcaBin(): string {
-  return process.env.ORCA_CLI_COMMAND?.trim() || 'orca'
-}
-
 function isCommandNotFound(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && (err as { code?: unknown }).code === 'ENOENT')
 }
@@ -58,7 +41,10 @@ function errorText(err: unknown): string {
     const rec = err as { code?: unknown; killed?: unknown; stderr?: unknown; message?: unknown }
     if (rec.code === 'ENOENT') return 'Command not found in PATH'
     if (rec.killed === true) return 'Command timed out'
-    if (typeof rec.stderr === 'string' && rec.stderr.trim()) return rec.stderr.trim().split('\n').slice(-1)[0]
+    if (typeof rec.stderr === 'string' && rec.stderr.trim()) {
+      const summary = extractStderrSummary(rec.stderr)
+      if (summary) return summary
+    }
     if (typeof rec.message === 'string') return rec.message
   }
   return String(err)
@@ -163,7 +149,7 @@ export async function fetchAntigravityQuota(): Promise<QuotaProviderState> {
     pools: []
   }
   try {
-    const { stdout } = await execFileAsync(resolveAgyBin(), ['usage', '--json'], {
+    const { stdout } = await execCliFile(resolveAgyBin(), ['usage', '--json'], {
       timeout: AGY_TIMEOUT_MS,
       maxBuffer: 4 * 1024 * 1024
     })
@@ -354,7 +340,7 @@ export async function fetchCodexQuotaAndAccounts(opts: { maxAttempts?: number } 
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
     try {
-      const { stdout } = await execFileAsync(resolveOrcaBin(), ['account', 'list', '--json'], {
+      const { stdout } = await execCliFile(resolveOrcaBin(), ['account', 'list', '--json'], {
         timeout: ORCA_TIMEOUT_MS,
         maxBuffer: 4 * 1024 * 1024
       })
@@ -408,7 +394,7 @@ export async function fetchCodexQuota(): Promise<QuotaProviderState> {
 }
 
 export async function selectOrcaAccount(agent: AccountProviderId, account: string): Promise<void> {
-  const { stdout } = await execFileAsync(
+  const { stdout } = await execCliFile(
     resolveOrcaBin(),
     ['account', 'select', '--agent', agent, '--account', account, '--json'],
     { timeout: ORCA_TIMEOUT_MS, maxBuffer: 2 * 1024 * 1024 }
