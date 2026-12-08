@@ -2,6 +2,16 @@
 
 All notable changes to **Worker Model Console** are documented in this file.
 
+## [1.2.3] - 2026-12-08
+
+### Fixed
+- **Protect unmanaged Skill & CLI files**: `installSkill()` and `installManagedCli()` now inspect target state before writing and refuse to overwrite existing user-authored (`unmanaged` / `external`) files at `~/.agents/skills/worker-model/SKILL.md`, `~/.claude/skills/worker-model/SKILL.md`, or `~/.local/bin/worker-model` (consistent with uninstall guards, and without exposing overwrite buttons in the UI).
+- **Bot key path-traversal hardening**: Validated `botKey` across `inspectBotSoulFile()`, `buildBotSoulBlock()`, `wireBotSoulFile()`, `unwireBotSoulFile()`, and `resolveBotId()` in `src/mcp.mjs` against empty values, `.` / `..`, path separators, drive prefixes, and control characters before resolving `~/.orca/bots/<botKey>/SOUL.md`.
+
+### Documentation
+- **Local read-only model discovery disclosure**: Disclosed local read-only reads of Orca's internal `agent-model-catalog.db`, `~/.claude/settings.json`, and `~/.codex/magpie-desktop-models.json` in `README.md` and `README.zh-CN.md`, noting planned migration once an official Orca Host API is available.
+- **Uninstall cleanup instructions**: Documented manual removal of `~/.orca/worker-model/mcp.mjs` (and `~/.orca/worker-model/`) after uninstalling the plugin in `README.md` and `README.zh-CN.md`.
+
 ## [1.2.2] - 2026-12-06
 
 ### Fixed
