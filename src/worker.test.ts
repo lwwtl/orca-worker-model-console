@@ -596,7 +596,7 @@ test('global and per-bot worktree placement policy across config, worker, MCP, a
     assert.equal(s3d.bots[0].setup, 'run')
     assert.equal(s3d.bots[0].setupSource, 'bot')
 
-    // Managed v3 SOUL.md includes startFlags & reuseFlags rule
+    // Managed v4 SOUL.md includes startFlags & reuseFlags rule
     const s4 = await worker.request('config.apply', { type: 'wireBotSoul', botKey: 'bot-1' })
     assert.equal(s4.bots[0].soulStatus, 'managed')
     const soulText = readFileSync(join(botDir, 'SOUL.md'), 'utf8')
@@ -973,6 +973,126 @@ test('botKey validation rejects path traversal and control characters across SOU
       assert.equal(readFileSync(join(validBotDir, 'SOUL.md'), 'utf8'), '# Valid Bot\n')
       assert.equal(readFileSync(decoyOrcaSoul, 'utf8'), '# Decoy Orca SOUL\n')
       assert.equal(readFileSync(decoyHomeSoul, 'utf8'), '# Decoy Home SOUL\n')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+})
+
+test('v4 lossless upgrade from v3 SOUL.md and Skill, plus MCP resolve_worker_model fallback behavior', async () => {
+  await withIsolatedEnv(async ({ home, orcaHome, configPath }) => {
+    assert.equal(MANAGED_VERSION, 4)
+
+    const prefix = '# Header Section\n\nCustom rule A: keep exact formatting.\n\n'
+    const v3Block = [
+      '<!-- orca-worker-model:start v3 zh -->',
+      '- 派 worker 的默认模型与工作区位置：不手写 `--agent / --model / --effort`；派发前优先调用 `worker-model` MCP 工具 `resolve_worker_model(bot: "bot-6")`（或在命令中拼接 `$(worker-model flags --bot bot-6)`），主引擎不可用时改用 `fallback: true` / `--fallback`；新建工作区时遵循返回的 `worktreeFlag`（或 `$(worker-model worktree --bot bot-6)`），复用已有工作区时保持 `--worktree id:<id>`；仅当 owner 本轮显式指定时覆盖。',
+      '<!-- orca-worker-model:end -->'
+    ].join('\n')
+    const suffix = '\n\n## Footer Section\n\n- Custom rule B: untouched.\n'
+
+    const botDir = join(orcaHome, 'bots', 'bot-6')
+    mkdirSync(botDir, { recursive: true })
+    writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'uuid-bot6', name: 'Bot 6', agent: 'claude' }))
+    writeFileSync(join(botDir, 'SOUL.md'), `${prefix}${v3Block}${suffix}`, 'utf8')
+
+    // v3 Skill files (zh and en) should be detected as outdated and upgraded to v4
+    const agentsSkillDir = join(home, '.agents', 'skills', 'worker-model')
+    const claudeSkillDir = join(home, '.claude', 'skills', 'worker-model')
+    mkdirSync(agentsSkillDir, { recursive: true })
+    mkdirSync(claudeSkillDir, { recursive: true })
+    writeFileSync(join(agentsSkillDir, 'SKILL.md'), '<!-- orca-worker-model-skill:v3:zh -->\n# Old ZH Skill\n', 'utf8')
+    writeFileSync(join(claudeSkillDir, 'SKILL.md'), '<!-- orca-worker-model-skill:v3:en -->\n# Old EN Skill\n', 'utf8')
+
+    assert.equal(inspectBotSoulFile('bot-6'), 'outdated')
+    assert.equal(inspectSkillTargets('zh').find((s) => s.id === 'agents')?.state, 'outdated')
+    assert.equal(inspectSkillTargets('en').find((s) => s.id === 'claude')?.state, 'outdated')
+
+    const host = mockHost()
+    const worker = await mountWorker(main, { host })
+    try {
+      await worker.request('locale.configure', { pref: 'zh' })
+      const afterSync = await worker.request('integration.syncAll', { includeUnwiredBots: false })
+      assert.equal(afterSync.bots[0].soulStatus, 'managed')
+      assert.equal(afterSync.integration.skills.find((s) => s.id === 'agents')?.state, 'current')
+
+      const updatedSoul = readFileSync(join(botDir, 'SOUL.md'), 'utf8')
+      const expectedV4Zh = buildBotSoulBlock('bot-6', 'zh')
+      assert.equal(updatedSoul, `${prefix}${expectedV4Zh}${suffix}`)
+      assert.ok(expectedV4Zh.startsWith('<!-- orca-worker-model:start v4 zh -->'))
+      assert.ok(expectedV4Zh.includes('startFlags'))
+      assert.ok(expectedV4Zh.includes('reuseFlags'))
+      assert.ok(expectedV4Zh.includes('--with-dispatch'))
+      assert.ok(expectedV4Zh.includes('503'))
+      assert.ok(expectedV4Zh.includes('配额耗尽'))
+      assert.equal(expectedV4Zh.includes('worktreeFlag'), false)
+      assert.equal(expectedV4Zh.includes('worker-model worktree'), false)
+
+      const v4EnBlock = buildBotSoulBlock('bot-6', 'en')
+      assert.ok(v4EnBlock.startsWith('<!-- orca-worker-model:start v4 en -->'))
+      assert.ok(v4EnBlock.includes('503'))
+      assert.ok(v4EnBlock.includes('quota exhaustion'))
+      assert.equal(v4EnBlock.includes('worktreeFlag'), false)
+
+      const zhSkill = readFileSync(join(agentsSkillDir, 'SKILL.md'), 'utf8')
+      assert.ok(zhSkill.includes('<!-- orca-worker-model-skill:v4:zh -->'))
+      assert.ok(zhSkill.includes('--with-dispatch --fallback'))
+      assert.ok(zhSkill.includes('503'))
+
+      installSkill('claude', 'en')
+      const enSkill = readFileSync(join(claudeSkillDir, 'SKILL.md'), 'utf8')
+      assert.ok(enSkill.includes('<!-- orca-worker-model-skill:v4:en -->'))
+      assert.ok(enSkill.includes('--with-dispatch --fallback'))
+      assert.ok(enSkill.includes('503'))
+
+      // Verify MCP resolve_worker_model schema and primary vs fallback responses
+      const syncedMcp = join(orcaHome, 'worker-model', 'mcp.mjs')
+      const mcpRequests = [
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/list' },
+        { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot-6' } } },
+        { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot-6', fallback: true } } }
+      ]
+      const mcpStdout = execFileSync('node', [syncedMcp, '--mcp'], {
+        input: `${mcpRequests.map((r) => JSON.stringify(r)).join('\n')}\n`,
+        encoding: 'utf8',
+        env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+      })
+      const mcpResps = mcpStdout
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l) as {
+          result?: {
+            tools?: Array<{ name: string; description: string; inputSchema: { properties?: { fallback?: { description?: string } } } }>
+            content?: Array<{ text: string }>
+          }
+        })
+
+      const resolveTool = mcpResps[1].result?.tools?.find((t) => t.name === 'resolve_worker_model')
+      assert.ok(resolveTool?.description.includes('503'))
+      assert.ok(resolveTool?.description.includes('single retry'))
+      assert.ok(resolveTool?.inputSchema.properties?.fallback?.description?.includes('503'))
+      assert.ok(resolveTool?.inputSchema.properties?.fallback?.description?.includes('single-task retry'))
+
+      const primaryRes = JSON.parse(mcpResps[2].result?.content?.[0]?.text ?? '{}') as {
+        usingFallback: boolean
+        fallbackPolicy: string
+        flags: string
+        fallback: { flags: string }
+      }
+      assert.equal(primaryRes.usingFallback, false)
+      assert.ok(primaryRes.fallbackPolicy.includes('Primary model active'))
+      assert.ok(primaryRes.fallbackPolicy.includes('503'))
+
+      const fallbackRes = JSON.parse(mcpResps[3].result?.content?.[0]?.text ?? '{}') as {
+        usingFallback: boolean
+        fallbackPolicy: string
+        flags: string
+        fallback: { flags: string }
+      }
+      assert.equal(fallbackRes.usingFallback, true)
+      assert.equal(fallbackRes.flags, fallbackRes.fallback.flags)
+      assert.ok(fallbackRes.fallbackPolicy.includes('Single-retry fallback active'))
     } finally {
       await worker.deactivate()
     }

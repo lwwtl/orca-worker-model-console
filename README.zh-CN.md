@@ -88,7 +88,7 @@ orca plugin install lwwtl/orca-worker-model-console
 
 | 工具名 | 说明 |
 | --- | --- |
-| `resolve_worker_model` | 按 Bot 或全局解析当前生效的 `--agent / --model / --effort` 参数及回退模型。 |
+| `resolve_worker_model` | 按 Bot 或全局解析当前生效的 `--agent / --model / --effort` 参数及回退模型（新任务始终从主模型起跑，`fallback: true` 仅限当前任务因配额耗尽或持续不可用失败后的单次重试）。 |
 | `get_worker_model_status` | 查看全局生效状态、默认/回退配置、覆盖状态、预设及各 Bot 解析结果。 |
 | `set_worker_model` | 切换全局或单 Bot 模型（支持 `today` / `date` / `locked` / `default` 或预设别名）。 |
 | `clear_worker_model_override` | 清除全局覆盖、单 Bot 覆盖（可选清除单 Bot 默认）或恢复全部默认。 |

@@ -263,7 +263,7 @@ const MCP_TOOLS = [
   {
     name: 'resolve_worker_model',
     description:
-      'Resolve the active sub-worker model (--agent / --model / --effort) and dispatch policies (--worktree, --keep-open, --setup) from Orca Worker Model Console. Call before `orca orchestration worker-start` instead of hardcoding flags. Use `startFlags` when creating a new worktree, or `reuseFlags` alongside `--worktree id:<existing>` when reusing an existing workspace. Pass fallback=true when the primary engine is unavailable.',
+      'Resolve the active sub-worker model (--agent / --model / --effort) and dispatch policies (--worktree, --keep-open, --setup) from Orca Worker Model Console. Call before `orca orchestration worker-start` instead of hardcoding flags. Use `startFlags` when creating a new worktree, or `reuseFlags` alongside `--worktree id:<existing>` when reusing an existing workspace. Always start every new task on the primary model (never pre-emptively pass or carry over fallback=true across tasks after past transient errors such as 503); pass fallback=true ONLY as a single retry for the current task after it actually fails due to primary-engine quota exhaustion or sustained unavailability.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -273,7 +273,8 @@ const MCP_TOOLS = [
         },
         fallback: {
           type: 'boolean',
-          description: 'When true, return the configured fallback model instead of the primary model.'
+          description:
+            'Default false. Every new task must start on the primary model; set true ONLY as a single-task retry for the current failed task after primary-engine quota exhaustion or sustained unavailability — never pre-emptively or carried over across tasks after past transient errors (e.g. 503).'
         }
       },
       additionalProperties: false
@@ -391,6 +392,10 @@ function executeMcpTool(name, rawArgs) {
       source,
       expires: spec.expires ?? null,
       note: spec.note ?? null,
+      usingFallback: fallback,
+      fallbackPolicy: fallback
+        ? 'Single-retry fallback active for the current failed task only. Start subsequent new tasks on the primary model (omit fallback=true).'
+        : 'Primary model active. Never pre-emptively pass or carry over fallback=true across tasks after past transient errors (e.g. 503); use fallback=true only as a single retry if the current task fails from quota exhaustion or sustained unavailability.',
       fallback: {
         agent: fb.spec.agent,
         model: fb.spec.model ?? null,
@@ -782,7 +787,9 @@ export function runCli(argv) {
         '  worker-model default <preset|agent [model] [effort]> [--bot <key>] [--keep-override]',
         '  worker-model fallback <preset|agent [model] [effort]>',
         '  worker-model reset [--bot <key> [--default]] [--all]',
-        '  worker-model --mcp   (run MCP JSON-RPC 2.0 server over stdio)'
+        '  worker-model --mcp   (run MCP JSON-RPC 2.0 server over stdio)',
+        '',
+        'Fallback rule: always start new tasks on the primary model; pass --fallback only as a single-task retry after quota exhaustion or sustained unavailability.'
       ].join('\n') + '\n'
     )
     return 0

@@ -608,7 +608,9 @@ export function createDict(locale: Locale) {
       : 'A global override is active. Use "Save & activate" to apply immediately.',
     saveDefault: zh ? '仅保存默认' : 'Save default',
     saveAndClearOverride: zh ? '保存并恢复默认' : 'Save & activate',
-    globalFallbackHint: zh ? '主引擎限流或不可用时由 Bot 自动降级调用。' : 'Used automatically when the primary engine is unavailable.',
+    globalFallbackHint: zh
+      ? '仅当当前任务因主引擎配额耗尽或持续不可用而失败时单次降级重试（新任务始终从主模型起跑）。'
+      : 'Single-task retry only when the current task fails from quota exhaustion or sustained unavailability (new tasks always start on primary).',
     saveFallback: zh ? '保存回退' : 'Save fallback',
     savedDefaultNotice: zh ? '已更新全员长期默认模型' : 'Saved global default model',
     savedDefaultActivatedNotice: zh ? '已更新全员默认并清除全局覆盖' : 'Updated global default and cleared override',

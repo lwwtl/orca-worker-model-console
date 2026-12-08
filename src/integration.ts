@@ -12,7 +12,7 @@ import type {
   SkillTargetStatus
 } from './protocol.ts'
 
-export const MANAGED_VERSION = 3
+export const MANAGED_VERSION = 4
 
 const SOUL_START_RE = /<!--\s*orca-worker-model:start(?:\s+v(\d+))?(?:\s+(zh|en))?\s*-->/
 const SOUL_BLOCK_RE = /\n?<!--\s*orca-worker-model:start(?:\s+v\d+)?(?:\s+(?:zh|en))?\s*-->[\s\S]*?<!--\s*orca-worker-model:end\s*-->\n?/
@@ -156,7 +156,9 @@ export function buildSkillContent(locale: Locale): string {
       '2. **派发前解析参数**：',
       '   - **优先（MCP）**：调用 `worker-model` MCP 的 `resolve_worker_model` 工具（传入当前 Bot 标识 `bot`）；新建工作区启动 `orca orchestration worker-start` 时使用返回的 `startFlags`（含 `--agent / --model / --effort` 与适用的 `--worktree` / `--keep-open` / `--setup`），复用已有工作区时使用 `reuseFlags` 并保持 `--worktree id:<id>`。',
       '   - **CLI 备选**：若当前会话未启用该 MCP，新建工作区拼接 `$(worker-model flags --bot <botKey> --with-dispatch)`，复用已有工作区拼接 `$(worker-model flags --bot <botKey> --with-dispatch --reuse)`。',
-      '3. **主引擎异常回退**：主引擎限流或不可用时，改调 `resolve_worker_model(bot, fallback: true)` 或 `$(worker-model flags --bot <botKey> --fallback)`。',
+      '3. **主引擎回退红线（严禁提前或跨任务降级）**：',
+      '   - **新任务必走默认主模型**：每个新派发任务必须严格按默认主模型起跑（不传 `fallback`），严禁因历史瞬时报错（如上游 503、偶发超时）提前或跨任务沿用 `fallback: true` / `--fallback`。',
+      '   - **仅限当前失败任务单次重试**：只有当**当前任务**实测因主引擎配额耗尽或持续不可用而失败时，才允许仅对该次失败任务单次改用 `resolve_worker_model(bot, fallback: true)` 或 `$(worker-model flags --bot <botKey> --with-dispatch --fallback)`（复用工作区加 `--reuse`），且不得影响后续任何新任务。',
       '4. **生效优先级**（高 → 低）：',
       '   1. owner 本轮显式指定模型',
       '   2. 单 Bot 覆盖（仅今日 / 指定日期 / 持续覆盖）',
@@ -193,7 +195,7 @@ export function buildSkillContent(locale: Locale): string {
     '',
     '# Worker Model Routing',
     '',
-    'Call `resolve_worker_model` from the `worker-model` MCP server (or splice `$(worker-model flags --bot <botKey>)`) before starting a sub-worker unless the owner explicitly named a model for this turn.',
+    'Call `resolve_worker_model` from the `worker-model` MCP server (or splice `$(worker-model flags --bot <botKey> --with-dispatch)`) before starting a sub-worker unless the owner explicitly named a model for this turn. Always start every new task on the primary model (never pre-emptively pass or carry over `fallback: true` / `--fallback` after past transient errors such as 503); use fallback only as a single-task retry after the current task fails due to quota exhaustion or sustained unavailability.',
     ''
   ].join('\n')
 }
@@ -282,8 +284,8 @@ export function buildBotSoulBlock(botKey: string, locale: Locale): string {
   const safeKey = assertSafeBotKey(botKey, locale)
   const body =
     locale === 'en'
-      ? `- Sub-worker model & dispatch routing: never hardcode \`--agent / --model / --effort\`. Call the \`worker-model\` MCP tool \`resolve_worker_model\` with \`bot: "${safeKey}"\` before dispatching a worker; use \`startFlags\` (or \`$(worker-model flags --bot ${safeKey} --with-dispatch)\`) when creating a new worktree, and \`reuseFlags\` alongside \`--worktree id:<id>\` when reusing an existing workspace. Use \`fallback: true\` / \`--fallback\` if the primary engine is unavailable. Override only when the owner explicitly specifies flags for the current turn.`
-      : `- 派 worker 的默认模型与派发策略：不手写 \`--agent / --model / --effort\`；派发前优先调用 \`worker-model\` MCP 工具 \`resolve_worker_model(bot: "${safeKey}")\`，新建工作区直接使用返回的 \`startFlags\`（含 \`--worktree\` / \`--keep-open\` / \`--setup\`，CLI 备选 \`$(worker-model flags --bot ${safeKey} --with-dispatch)\`），复用已有工作区使用 \`reuseFlags\` 并保持 \`--worktree id:<id>\`；主引擎不可用时改用 \`fallback: true\` / \`--fallback\`；仅当 owner 本轮显式指定时覆盖。`
+      ? `- Sub-worker model & dispatch routing: never hardcode \`--agent / --model / --effort\`. Call the \`worker-model\` MCP tool \`resolve_worker_model\` with \`bot: "${safeKey}"\` before dispatching a worker; use \`startFlags\` (or \`$(worker-model flags --bot ${safeKey} --with-dispatch)\`) when creating a new worktree, and \`reuseFlags\` alongside \`--worktree id:<id>\` when reusing an existing workspace. Always start every new task on the primary model — never pre-emptively pass or carry over \`fallback: true\` / \`--fallback\` across tasks after past transient errors (e.g. 503); only use \`fallback: true\` / \`--fallback\` as a single retry for the current failed task after the primary engine actually fails due to quota exhaustion or sustained unavailability (without affecting subsequent new tasks). Override only when the owner explicitly specifies flags for the current turn.`
+      : `- 派 worker 的默认模型与派发策略：不手写 \`--agent / --model / --effort\`；派发前优先调用 \`worker-model\` MCP 工具 \`resolve_worker_model(bot: "${safeKey}")\`，新建工作区直接使用返回的 \`startFlags\`（含 \`--worktree\` / \`--keep-open\` / \`--setup\`，CLI 备选 \`$(worker-model flags --bot ${safeKey} --with-dispatch)\`），复用已有工作区使用 \`reuseFlags\` 并保持 \`--worktree id:<id>\`；每个新派发任务必须严格按默认主模型起跑，严禁因历史瞬时报错（如 503）提前或跨任务沿用 \`fallback: true\` / \`--fallback\`；仅当当前任务实测因主引擎配额耗尽或持续不可用而失败时，才允许仅对该次失败任务单次改用 \`fallback: true\` / \`--fallback\`（且不影响后续新任务）；仅当 owner 本轮显式指定时覆盖。`
   return `<!-- orca-worker-model:start v${MANAGED_VERSION} ${locale} -->\n${body}\n<!-- orca-worker-model:end -->`
 }
 

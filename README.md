@@ -88,7 +88,7 @@ Once enabled, the `worker-model` MCP server exposes four tools directly to your 
 
 | Tool | Purpose |
 | --- | --- |
-| `resolve_worker_model` | Resolve the active `--agent / --model / --effort` flags (plus fallback) for a given `bot` or globally. |
+| `resolve_worker_model` | Resolve the active `--agent / --model / --effort` flags (plus fallback) for a given `bot` or globally. Always starts new tasks on the primary model; `fallback=true` is strictly for single-task retry on quota exhaustion or sustained unavailability. |
 | `get_worker_model_status` | Inspect active global model, default, fallback, overrides, presets, and per-bot effective models. |
 | `set_worker_model` | Switch global or per-bot model with `scope`: `"today"`, `"date"`, `"locked"`, or `"default"`, or by `preset`. |
 | `clear_worker_model_override` | Clear global override, a single Bot override (optionally its Bot default), or all overrides at once. |

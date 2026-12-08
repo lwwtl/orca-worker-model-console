@@ -528,6 +528,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('locale.configure', async (input) => {
+    if (initStoragePromise) await initStoragePromise
     const pref = parseLocalePref(input.pref)
     localePref = pref
     await orca.storage.set(LOCALE_PREF_KEY, pref)
