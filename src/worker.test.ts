@@ -7,6 +7,19 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import { applyConfigAction, buildInitialConfig, DEFAULT_CONFIG, formatFlags, resolveEffectiveForBot } from './config.ts'
 import { extractStderrSummary, resolveAgyBin, resolveOrcaBin } from './cli-exec.ts'
 import {
+  buildBotSoulBlock,
+  inspectBotSoulFile,
+  inspectCliStatus,
+  inspectSkillTargets,
+  installManagedCli,
+  installSkill,
+  MANAGED_VERSION,
+  uninstallManagedCli,
+  uninstallSkill,
+  unwireBotSoulFile,
+  wireBotSoulFile
+} from './integration.ts'
+import {
   botDefaultShadowed,
   botHasOwnSetting,
   findQuotaPool,
@@ -808,5 +821,120 @@ test('empty seenModels baseline does not mark initial discovered models as new',
       assert.equal(claude.models.every((m) => !m.isNew), true)
     }
     await worker.deactivate()
+  })
+})
+
+test('installSkill and installManagedCli refuse to overwrite unmanaged/external files while allowing managed upgrades', async () => {
+  await withIsolatedEnv(async ({ home }) => {
+    const agentsSkillDir = join(home, '.agents', 'skills', 'worker-model')
+    const claudeSkillDir = join(home, '.claude', 'skills', 'worker-model')
+    const cliBinDir = join(home, '.local', 'bin')
+    mkdirSync(agentsSkillDir, { recursive: true })
+    mkdirSync(claudeSkillDir, { recursive: true })
+    mkdirSync(cliBinDir, { recursive: true })
+
+    const customAgentsSkill = '# Custom User Agent Skill\nDo not touch.\n'
+    const customCliScript = '#!/bin/sh\necho "user custom cli"\n'
+    const agentsSkillPath = join(agentsSkillDir, 'SKILL.md')
+    const claudeSkillPath = join(claudeSkillDir, 'SKILL.md')
+    const cliPath = join(cliBinDir, 'worker-model')
+
+    writeFileSync(agentsSkillPath, customAgentsSkill, 'utf8')
+    writeFileSync(claudeSkillPath, '<!-- orca-worker-model-skill:v1:en -->\n# Old Managed Skill\n', 'utf8')
+    writeFileSync(cliPath, customCliScript, 'utf8')
+
+    // Direct calls refuse to overwrite or uninstall unmanaged/external targets
+    assert.throws(() => installSkill('agents', 'en'), /不是插件托管文件/)
+    assert.throws(() => uninstallSkill('agents'), /不是插件托管文件/)
+    assert.throws(() => installManagedCli(), /并非插件托管版本/)
+    assert.throws(() => uninstallManagedCli(), /并非插件托管版本/)
+    assert.equal(readFileSync(agentsSkillPath, 'utf8'), customAgentsSkill)
+    assert.equal(readFileSync(cliPath, 'utf8'), customCliScript)
+
+    // Worker RPC handlers reject with errors and leave user files untouched
+    const host = mockHost({ storage: { 'plugin.lastSeenVersion': '1.0.0' } })
+    const worker = await mountWorker(main, { host })
+    try {
+      await assert.rejects(() => worker.request('integration.skill', { target: 'agents', action: 'install' }))
+      await assert.rejects(() => worker.request('integration.cli', { action: 'install' }))
+      assert.equal(readFileSync(agentsSkillPath, 'utf8'), customAgentsSkill)
+      assert.equal(readFileSync(cliPath, 'utf8'), customCliScript)
+
+      // syncAll upgrades outdated managed Skill (claude) without touching unmanaged Skill (agents)
+      const synced = await worker.request('integration.syncAll', { includeUnwiredBots: false })
+      assert.equal(synced.integration.skills.find((s) => s.id === 'agents')?.state, 'unmanaged')
+      assert.equal(synced.integration.skills.find((s) => s.id === 'claude')?.state, 'current')
+      assert.equal(readFileSync(agentsSkillPath, 'utf8'), customAgentsSkill)
+      assert.ok(readFileSync(claudeSkillPath, 'utf8').includes(`v${MANAGED_VERSION}`))
+
+      // Managed CLI can be upgraded when marker is present, and installed cleanly when missing
+      writeFileSync(cliPath, '#!/usr/bin/env sh\n# orca-worker-model:managed v1\necho old\n', 'utf8')
+      assert.equal(inspectCliStatus().state, 'managed')
+      const afterCliUpgrade = await worker.request('integration.cli', { action: 'install' })
+      assert.equal(afterCliUpgrade.integration.cli.state, 'managed')
+      assert.ok(readFileSync(cliPath, 'utf8').includes(`v${MANAGED_VERSION}`))
+
+      const afterCliUninstall = await worker.request('integration.cli', { action: 'uninstall' })
+      assert.equal(afterCliUninstall.integration.cli.state, 'missing')
+      const afterCliReinstall = installManagedCli()
+      assert.equal(afterCliReinstall.state, 'managed')
+
+      // Unmanaged empty file is also protected (and missing skill can be freshly installed)
+      uninstallSkill('claude')
+      assert.equal(inspectSkillTargets('en').find((s) => s.id === 'claude')?.state, 'missing')
+      installSkill('claude', 'en')
+      assert.equal(inspectSkillTargets('en').find((s) => s.id === 'claude')?.state, 'current')
+      uninstallSkill('claude')
+
+      mkdirSync(claudeSkillDir, { recursive: true })
+      writeFileSync(claudeSkillPath, '', 'utf8')
+      assert.equal(inspectSkillTargets('en').find((s) => s.id === 'claude')?.state, 'unmanaged')
+      assert.throws(() => installSkill('claude', 'en'), /不是插件托管文件/)
+      assert.equal(readFileSync(claudeSkillPath, 'utf8'), '')
+    } finally {
+      await worker.deactivate()
+    }
+  })
+})
+
+test('botKey validation rejects path traversal and control characters across SOUL helpers and RPC', async () => {
+  await withIsolatedEnv(async ({ home, orcaHome }) => {
+    const validBotDir = join(orcaHome, 'bots', 'valid-bot')
+    mkdirSync(validBotDir, { recursive: true })
+    writeFileSync(join(validBotDir, 'bot.json'), JSON.stringify({ id: 'uuid-valid', name: 'Valid Bot', agent: 'claude' }))
+    writeFileSync(join(validBotDir, 'SOUL.md'), '# Valid Bot\n')
+
+    const decoyOrcaSoul = join(orcaHome, 'SOUL.md')
+    const decoyHomeSoul = join(home, 'SOUL.md')
+    writeFileSync(decoyOrcaSoul, '# Decoy Orca SOUL\n')
+    writeFileSync(decoyHomeSoul, '# Decoy Home SOUL\n')
+
+    const invalidKeys = ['', '   ', '.', '..', '../SOUL.md', '../../SOUL.md', 'a/b', 'a\\b', 'bot\0evil', 'bot\nevil', '/etc/passwd', 'C:evil']
+    for (const badKey of invalidKeys) {
+      assert.throws(() => inspectBotSoulFile(badKey), /Invalid bot key|无效的 Bot 标识/)
+      assert.throws(() => buildBotSoulBlock(badKey, 'en'), /Invalid bot key/)
+      assert.throws(() => wireBotSoulFile(badKey, 'zh'), /无效的 Bot 标识/)
+      assert.throws(() => unwireBotSoulFile(badKey, 'en'), /Invalid bot key/)
+    }
+
+    const host = mockHost()
+    const worker = await mountWorker(main, { host })
+    try {
+      for (const badKey of ['..', '../SOUL.md', 'a/b', 'a\\b', 'bot\0evil']) {
+        await assert.rejects(() => worker.request('integration.soulPreview', { botKey: badKey }))
+        await assert.rejects(() => worker.request('config.apply', { type: 'wireBotSoul', botKey: badKey }))
+        await assert.rejects(() => worker.request('config.apply', { type: 'unwireBotSoul', botKey: badKey }))
+      }
+
+      // Batch wireAllBotSouls pre-validates all keys so an invalid entry does not partially mutate valid bots
+      await assert.rejects(() =>
+        worker.request('config.apply', { type: 'wireAllBotSouls', botKeys: ['valid-bot', '../SOUL.md'] })
+      )
+      assert.equal(readFileSync(join(validBotDir, 'SOUL.md'), 'utf8'), '# Valid Bot\n')
+      assert.equal(readFileSync(decoyOrcaSoul, 'utf8'), '# Decoy Orca SOUL\n')
+      assert.equal(readFileSync(decoyHomeSoul, 'utf8'), '# Decoy Home SOUL\n')
+    } finally {
+      await worker.deactivate()
+    }
   })
 })

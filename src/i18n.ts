@@ -347,12 +347,11 @@ export function createDict(locale: Locale) {
     skillStateLabel(state: 'missing' | 'outdated' | 'unmanaged' | 'current'): string {
       if (state === 'current') return zh ? '已同步最新' : 'Up to date'
       if (state === 'outdated') return zh ? '有新版可同步' : 'Update available'
-      if (state === 'unmanaged') return zh ? '存在非托管文件' : 'Unmanaged file'
+      if (state === 'unmanaged') return zh ? '非托管文件（已保护）' : 'Unmanaged file (protected)'
       return zh ? '未安装' : 'Not installed'
     },
     installBtn: zh ? '安装' : 'Install',
     syncBtn: zh ? '同步新版' : 'Sync',
-    overwriteBtn: zh ? '覆盖安装' : 'Overwrite',
     removeBtn: zh ? '移除' : 'Remove',
     skillInstalledNotice: (target: string) => (zh ? `已同步 Skill 到 ${target}` : `Synced Skill to ${target}`),
     skillRemovedNotice: (target: string) => (zh ? `已移除 ${target} 中的托管 Skill` : `Removed managed Skill from ${target}`),
@@ -360,13 +359,13 @@ export function createDict(locale: Locale) {
     cliBlockTitle: zh ? '命令行 CLI（兼容模式）' : 'CLI Compatibility (Optional)',
     cliStateLabel(state: 'missing' | 'external' | 'managed'): string {
       if (state === 'managed') return zh ? '已托管（跟随热更新）' : 'Managed (auto-updates)'
-      if (state === 'external') return zh ? '外部脚本（可切为托管版）' : 'External script'
+      if (state === 'external') return zh ? '外部脚本（已保护）' : 'External script (protected)'
       return zh ? '未安装' : 'Not installed'
     },
     cliHint: zh
       ? '如需继续在 Shell 或旧规则里使用 $(worker-model flags --bot ...)，可安装内嵌 Node 包装器，与 MCP 共享同一份脚本。'
       : 'Optional shell wrapper at ~/.local/bin/worker-model sharing the same runtime script for $(worker-model flags ...) workflows.',
-    cliInstallBtn: (external: boolean) => (external ? (zh ? '切换为托管版' : 'Replace with managed') : zh ? '安装 CLI' : 'Install CLI'),
+    cliInstallBtn: zh ? '安装 CLI' : 'Install CLI',
     cliInstalledNotice: zh ? '已安装插件托管版 worker-model CLI' : 'Installed managed worker-model CLI',
     cliRemovedNotice: zh ? '已卸载插件托管版 CLI' : 'Uninstalled managed CLI',
 

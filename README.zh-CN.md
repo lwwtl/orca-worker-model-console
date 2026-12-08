@@ -112,11 +112,36 @@ worker-model reset --all
 
 ---
 
-## 隐私与安全
+## 隐私、本地只读访问与安全
 
 - **完全本地运行**：所有模型规则、Bot 配置与面板偏好均保存在本机（`~/.orca/worker-model.json` 与 Orca 插件存储），不上传任何数据。
+- **本地只读模型目录发现（官方 Host API 就绪前临时方案）**：在 Orca 尚未开放官方模型发现 Host API 期间，插件仅在本机以**严格只读**方式读取以下文件用于展示可选 Agent 与模型目录，绝不修改原文件，也不向任何外部服务上传数据：
+  - Orca 内部模型缓存库 `agent-model-catalog.db`（以 `{ readOnly: true }` 只读模式打开，位于 macOS `~/Library/Application Support/orca/`、Windows `%APPDATA%\orca\` 或 Linux `${XDG_CONFIG_HOME:-~/.config}/orca/`）；
+  - `~/.claude/settings.json`（仅读取 `modelPicker.options` 中的 Claude 模型选项）；
+  - `~/.codex/magpie-desktop-models.json`（仅当 `agent-model-catalog.db` 未包含 Codex 模型时作为只读补充）。
+  - **待 Orca 官方提供模型发现 Host API 后，插件将第一时间迁移至官方 Host API。**
 - **中转站密钥加密存储**：可选配置的中转站查询密钥仅存放在 Orca 加密存储（`secrets:own`）中，仅用于请求你填写的 `GET <url>/v1/usage`。
+- **保护用户自建文件**：安装可选 Skill（`~/.agents/skills/worker-model/SKILL.md`、`~/.claude/skills/worker-model/SKILL.md`）或 CLI 包装器（`~/.local/bin/worker-model`）时，若检测到已存在非插件托管的外部文件，会拒绝覆盖。
 - **零遥测、零第三方依赖**：无任何外部 npm 依赖包，仅使用 Node.js 内置模块与 Orca 插件 API。
+
+---
+
+## 卸载与清理
+
+1. 在 Orca 中卸载插件前，可先在 **设置 → 接入** 中点击 **移除**，无损清理已写入 Bot `SOUL.md` 的托管规则块以及已安装的托管版 Skill / `~/.local/bin/worker-model` CLI。
+2. 卸载插件后，可手动删除插件自动同步的内置 MCP 运行时脚本 `~/.orca/worker-model/mcp.mjs`（及其目录）：
+
+```sh
+# macOS / Linux
+rm -rf ~/.orca/worker-model
+```
+
+```powershell
+# Windows (PowerShell)
+Remove-Item -Recurse -Force "$env:USERPROFILE\.orca\worker-model"
+```
+
+如需同时清除保存的模型路由配置，可一并删除 `~/.orca/worker-model.json`。
 
 ---
 

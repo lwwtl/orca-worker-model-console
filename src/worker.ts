@@ -604,9 +604,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('integration.soulPreview', async (input) => {
     const botKey = input.botKey?.trim()
     if (!botKey) throw invalidParams('缺少 Bot 标识')
+    const status = inspectBotSoulFile(botKey)
     return {
       block: buildBotSoulBlock(botKey, activeLocale()),
-      status: inspectBotSoulFile(botKey)
+      status
     }
   })
 
@@ -687,6 +688,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       const keys = [...new Set(action.botKeys.map((k) => k.trim()).filter(Boolean))]
       if (keys.length === 0) return publish(orca, false)
       const loc = activeLocale()
+      for (const key of keys) {
+        inspectBotSoulFile(key)
+      }
       for (const key of keys) {
         wireBotSoulFile(key, loc)
       }

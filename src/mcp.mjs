@@ -211,11 +211,24 @@ export function discoverLocalBots() {
   return list
 }
 
+function isSafeBotSegment(raw) {
+  return (
+    typeof raw === 'string' &&
+    raw.length > 0 &&
+    raw !== '.' &&
+    raw !== '..' &&
+    !raw.includes('/') &&
+    !raw.includes('\\') &&
+    !/[\u0000-\u001f]/.test(raw) &&
+    !/^[A-Za-z]:/.test(raw)
+  )
+}
+
 export function resolveBotId(raw) {
   const trimmed = typeof raw === 'string' ? raw.trim() : ''
   if (!trimmed) return detectBotFromCwd()
   const botsRoot = join(getOrcaHome(), 'bots')
-  if (existsSync(join(botsRoot, trimmed))) return trimmed
+  if (isSafeBotSegment(trimmed) && existsSync(join(botsRoot, trimmed))) return trimmed
   const matches = discoverLocalBots().filter((b) => b.name === trimmed || b.id === trimmed)
   if (matches.length === 1) return matches[0].id
   return trimmed

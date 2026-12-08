@@ -1,9 +1,8 @@
 // Bot、MCP 运行时、内嵌 CLI 与 Skill 托管接入：统一维护版本标记，支持安装、同步升级与干净卸载。
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { getLocalCliPath, getOrcaHome } from './config.ts'
+import { getLocalCliPath, getOrcaHome, getUserHome } from './config.ts'
 import type {
   BotSoulStatus,
   CliIntegrationStatus,
@@ -41,6 +40,15 @@ export function getManagedMcpPath(): string {
 
 function getSourceMcpPath(): string {
   return join(MODULE_DIR, 'mcp.mjs')
+}
+
+function pathExistsOnDisk(filePath: string): boolean {
+  try {
+    lstatSync(filePath)
+    return true
+  } catch {
+    return false
+  }
 }
 
 function writeAtomic(filePath: string, content: string, mode?: number): void {
@@ -85,7 +93,7 @@ function buildManagedCliScript(): string {
 
 export function inspectCliStatus(): CliIntegrationStatus {
   const path = getLocalCliPath()
-  if (!existsSync(path)) return { state: 'missing', path }
+  if (!pathExistsOnDisk(path)) return { state: 'missing', path }
   try {
     const content = readFileSync(path, 'utf8')
     if (content.includes(CLI_MANAGED_MARKER)) {
@@ -98,10 +106,13 @@ export function inspectCliStatus(): CliIntegrationStatus {
 }
 
 export function installManagedCli(): CliIntegrationStatus {
+  const status = inspectCliStatus()
+  if (status.state === 'external') {
+    throw new Error('当前 CLI 并非插件托管版本，为避免覆盖外部脚本已取消安装。')
+  }
   const runtime = syncMcpRuntime()
   if (!runtime.synced) throw new Error(runtime.error ?? 'MCP 运行时脚本同步失败。')
-  const path = getLocalCliPath()
-  writeAtomic(path, buildManagedCliScript(), 0o755)
+  writeAtomic(status.path, buildManagedCliScript(), 0o755)
   return inspectCliStatus()
 }
 
@@ -117,7 +128,10 @@ export function uninstallManagedCli(): CliIntegrationStatus {
 // ───────────────────────── Skill 托管 ─────────────────────────
 
 function skillTargetPath(target: SkillTargetId): string {
-  const home = process.env.ORCA_WORKER_MODEL_HOME?.trim() || homedir()
+  if (target !== 'agents' && target !== 'claude') {
+    throw new Error(`无效的 Skill 目标目录：${String(target)}`)
+  }
+  const home = getUserHome()
   if (target === 'agents') return join(home, '.agents', 'skills', 'worker-model', 'SKILL.md')
   return join(home, '.claude', 'skills', 'worker-model', 'SKILL.md')
 }
@@ -184,60 +198,91 @@ export function buildSkillContent(locale: Locale): string {
   ].join('\n')
 }
 
+function inspectSkillTarget(id: SkillTargetId, preferredLocale: Locale): SkillTargetStatus {
+  const path = skillTargetPath(id)
+  if (!pathExistsOnDisk(path)) {
+    return { id, path, state: 'missing', installedVersion: null, installedLocale: null }
+  }
+  try {
+    const content = readFileSync(path, 'utf8')
+    const match = content.match(SKILL_MARKER_RE)
+    if (!match) {
+      return { id, path, state: 'unmanaged', installedVersion: null, installedLocale: null }
+    }
+    const ver = Number(match[1])
+    const loc = match[2] === 'zh' || match[2] === 'en' ? match[2] : null
+    const upToDate = ver >= MANAGED_VERSION && (!loc || loc === preferredLocale)
+    return {
+      id,
+      path,
+      state: upToDate ? 'current' : 'outdated',
+      installedVersion: ver,
+      installedLocale: loc
+    }
+  } catch {
+    return { id, path, state: 'unmanaged', installedVersion: null, installedLocale: null }
+  }
+}
+
 export function inspectSkillTargets(preferredLocale: Locale): SkillTargetStatus[] {
-  const targets: Array<{ id: SkillTargetId; labelZh: string; labelEn: string }> = [
-    { id: 'agents', labelZh: '通用 Agent Skills (~/.agents/skills)', labelEn: 'Shared Agent Skills (~/.agents/skills)' },
-    { id: 'claude', labelZh: 'Claude Code Skills (~/.claude/skills)', labelEn: 'Claude Code Skills (~/.claude/skills)' }
-  ]
-  return targets.map((t) => {
-    const path = skillTargetPath(t.id)
-    if (!existsSync(path)) {
-      return { id: t.id, path, state: 'missing', installedVersion: null, installedLocale: null }
-    }
-    try {
-      const content = readFileSync(path, 'utf8')
-      const match = content.match(SKILL_MARKER_RE)
-      if (!match) {
-        return { id: t.id, path, state: 'unmanaged', installedVersion: null, installedLocale: null }
-      }
-      const ver = Number(match[1])
-      const loc = match[2] === 'zh' || match[2] === 'en' ? match[2] : null
-      const upToDate = ver >= MANAGED_VERSION && (!loc || loc === preferredLocale)
-      return {
-        id: t.id,
-        path,
-        state: upToDate ? 'current' : 'outdated',
-        installedVersion: ver,
-        installedLocale: loc
-      }
-    } catch {
-      return { id: t.id, path, state: 'unmanaged', installedVersion: null, installedLocale: null }
-    }
-  })
+  const targets: SkillTargetId[] = ['agents', 'claude']
+  return targets.map((id) => inspectSkillTarget(id, preferredLocale))
 }
 
 export function installSkill(target: SkillTargetId, locale: Locale): void {
-  const path = skillTargetPath(target)
-  writeAtomic(path, buildSkillContent(locale), 0o644)
+  const status = inspectSkillTarget(target, locale)
+  if (status.state === 'unmanaged') {
+    throw new Error('该目录中的 SKILL.md 不是插件托管文件，为避免覆盖外部文件已取消安装。')
+  }
+  writeAtomic(status.path, buildSkillContent(locale), 0o644)
 }
 
 export function uninstallSkill(target: SkillTargetId): void {
-  const path = skillTargetPath(target)
-  if (!existsSync(path)) return
-  const content = readFileSync(path, 'utf8')
-  if (!SKILL_MARKER_RE.test(content)) {
+  const status = inspectSkillTarget(target, 'en')
+  if (status.state === 'missing') return
+  if (status.state === 'unmanaged') {
     throw new Error('该目录中的 SKILL.md 不是插件托管文件，已取消移除。')
   }
-  rmSync(dirname(path), { recursive: true, force: true })
+  rmSync(dirname(status.path), { recursive: true, force: true })
 }
 
 // ───────────────────────── Bot SOUL.md 托管区块 ─────────────────────────
 
+function assertSafeBotKey(botKey: string, locale: Locale = 'zh'): string {
+  const trimmed = typeof botKey === 'string' ? botKey.trim() : ''
+  if (
+    typeof botKey !== 'string' ||
+    !trimmed ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    botKey.includes('/') ||
+    botKey.includes('\\') ||
+    /[\u0000-\u001f]/.test(botKey) ||
+    isAbsolute(trimmed) ||
+    /^[A-Za-z]:/.test(trimmed)
+  ) {
+    throw new Error(locale === 'en' ? `Invalid bot key [${String(botKey)}].` : `无效的 Bot 标识 [${String(botKey)}]。`)
+  }
+  return trimmed
+}
+
+function resolveBotSoulPath(botKey: string, locale: Locale = 'zh'): string {
+  const safeKey = assertSafeBotKey(botKey, locale)
+  const botsRoot = resolve(join(getOrcaHome(), 'bots'))
+  const botDir = resolve(botsRoot, safeKey)
+  const rel = relative(botsRoot, botDir)
+  if (!rel || rel === '.' || rel === '..' || rel.startsWith('..') || isAbsolute(rel)) {
+    throw new Error(locale === 'en' ? `Invalid bot key [${String(botKey)}].` : `无效的 Bot 标识 [${String(botKey)}]。`)
+  }
+  return join(botDir, 'SOUL.md')
+}
+
 export function buildBotSoulBlock(botKey: string, locale: Locale): string {
+  const safeKey = assertSafeBotKey(botKey, locale)
   const body =
     locale === 'en'
-      ? `- Sub-worker model & dispatch routing: never hardcode \`--agent / --model / --effort\`. Call the \`worker-model\` MCP tool \`resolve_worker_model\` with \`bot: "${botKey}"\` before dispatching a worker; use \`startFlags\` (or \`$(worker-model flags --bot ${botKey} --with-dispatch)\`) when creating a new worktree, and \`reuseFlags\` alongside \`--worktree id:<id>\` when reusing an existing workspace. Use \`fallback: true\` / \`--fallback\` if the primary engine is unavailable. Override only when the owner explicitly specifies flags for the current turn.`
-      : `- 派 worker 的默认模型与派发策略：不手写 \`--agent / --model / --effort\`；派发前优先调用 \`worker-model\` MCP 工具 \`resolve_worker_model(bot: "${botKey}")\`，新建工作区直接使用返回的 \`startFlags\`（含 \`--worktree\` / \`--keep-open\` / \`--setup\`，CLI 备选 \`$(worker-model flags --bot ${botKey} --with-dispatch)\`），复用已有工作区使用 \`reuseFlags\` 并保持 \`--worktree id:<id>\`；主引擎不可用时改用 \`fallback: true\` / \`--fallback\`；仅当 owner 本轮显式指定时覆盖。`
+      ? `- Sub-worker model & dispatch routing: never hardcode \`--agent / --model / --effort\`. Call the \`worker-model\` MCP tool \`resolve_worker_model\` with \`bot: "${safeKey}"\` before dispatching a worker; use \`startFlags\` (or \`$(worker-model flags --bot ${safeKey} --with-dispatch)\`) when creating a new worktree, and \`reuseFlags\` alongside \`--worktree id:<id>\` when reusing an existing workspace. Use \`fallback: true\` / \`--fallback\` if the primary engine is unavailable. Override only when the owner explicitly specifies flags for the current turn.`
+      : `- 派 worker 的默认模型与派发策略：不手写 \`--agent / --model / --effort\`；派发前优先调用 \`worker-model\` MCP 工具 \`resolve_worker_model(bot: "${safeKey}")\`，新建工作区直接使用返回的 \`startFlags\`（含 \`--worktree\` / \`--keep-open\` / \`--setup\`，CLI 备选 \`$(worker-model flags --bot ${safeKey} --with-dispatch)\`），复用已有工作区使用 \`reuseFlags\` 并保持 \`--worktree id:<id>\`；主引擎不可用时改用 \`fallback: true\` / \`--fallback\`；仅当 owner 本轮显式指定时覆盖。`
   return `<!-- orca-worker-model:start v${MANAGED_VERSION} ${locale} -->\n${body}\n<!-- orca-worker-model:end -->`
 }
 
@@ -254,7 +299,7 @@ export function inspectBotSoulContent(content: string): BotSoulStatus {
 }
 
 export function inspectBotSoulFile(botKey: string): BotSoulStatus {
-  const soulPath = join(getOrcaHome(), 'bots', botKey, 'SOUL.md')
+  const soulPath = resolveBotSoulPath(botKey)
   if (!existsSync(soulPath)) return 'none'
   try {
     return inspectBotSoulContent(readFileSync(soulPath, 'utf8'))
@@ -265,7 +310,7 @@ export function inspectBotSoulFile(botKey: string): BotSoulStatus {
 
 /** 写入或无损升级 Bot SOUL.md 中的托管接入区块；若存在旧版单行规则则就地替换为托管区块。 */
 export function wireBotSoulFile(botKey: string, locale: Locale): BotSoulStatus {
-  const soulPath = join(getOrcaHome(), 'bots', botKey, 'SOUL.md')
+  const soulPath = resolveBotSoulPath(botKey, locale)
   if (!existsSync(soulPath)) {
     throw new Error(locale === 'en' ? `SOUL.md not found for bot [${botKey}].` : `未找到 Bot [${botKey}] 的 SOUL.md 文件。`)
   }
@@ -287,7 +332,7 @@ export function wireBotSoulFile(botKey: string, locale: Locale): BotSoulStatus {
 
 /** 从 Bot SOUL.md 中移除插件托管区块（或旧版单行接入规则），保留其余内容。 */
 export function unwireBotSoulFile(botKey: string, locale: Locale): BotSoulStatus {
-  const soulPath = join(getOrcaHome(), 'bots', botKey, 'SOUL.md')
+  const soulPath = resolveBotSoulPath(botKey, locale)
   if (!existsSync(soulPath)) {
     throw new Error(locale === 'en' ? `SOUL.md not found for bot [${botKey}].` : `未找到 Bot [${botKey}] 的 SOUL.md 文件。`)
   }

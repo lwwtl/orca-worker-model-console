@@ -706,6 +706,7 @@ function onboardingCard(snap: DashboardSnapshot, d: Dict): string {
   const soulDone = localBots.length === 0 || pendingBots.length === 0
   const configDone = snap.configExists
   const hasAnySkill = snap.integration.skills.some((s) => s.state === 'current' || s.state === 'outdated')
+  const installableSkill = !hasAnySkill ? snap.integration.skills.find((s) => s.state === 'missing') : undefined
 
   // 所有核心接入已完成时自动隐藏，不打扰日常使用
   if (mcpDone && soulDone && configDone) return ''
@@ -735,8 +736,8 @@ function onboardingCard(snap: DashboardSnapshot, d: Dict): string {
           disabled: ui.busy
         })
       : ''
-  const step3Action = !hasAnySkill
-    ? button(d.guideInstallSkill, 'skill-install', { cls: 'outline', data: { target: 'agents' }, disabled: ui.busy })
+  const step3Action = installableSkill
+    ? button(d.guideInstallSkill, 'skill-install', { cls: 'outline', data: { target: installableSkill.id }, disabled: ui.busy })
     : ''
 
   return `<section class="guide-card enter" data-key="onboarding" style="--i:1">
@@ -767,7 +768,7 @@ function onboardingCard(snap: DashboardSnapshot, d: Dict): string {
       ${stepDot(configDone, 3)}
       <div class="grow stack tight">
         <span class="guide-step-title">${esc(d.guideStepStartTitle)}</span>
-        <span class="faint">${esc(configDone ? d.guideStepStartDone : d.guideStepStartPending(hasAnySkill))}</span>
+        <span class="faint">${esc(configDone ? d.guideStepStartDone : d.guideStepStartPending(hasAnySkill || !installableSkill))}</span>
       </div>
       ${step3Action}
     </div>
@@ -1642,14 +1643,14 @@ function settingsIntegrationTab(snap: DashboardSnapshot, d: Dict): string {
     ${intg.skills
       .map((s) => {
         const badgeCls = s.state === 'current' ? 'lvl-ok' : s.state === 'outdated' ? 'hot' : 'line'
-        const installText = s.state === 'outdated' ? d.syncBtn : s.state === 'unmanaged' ? d.overwriteBtn : d.installBtn
+        const installText = s.state === 'outdated' ? d.syncBtn : d.installBtn
         return `<div class="int-row">
           <div class="grow">
             <div class="xs" style="font-weight:550">${esc(d.skillTargetName(s.id))}</div>
             <span class="tag ${badgeCls}">${esc(d.skillStateLabel(s.state))}</span>
           </div>
           <div class="row">
-            ${s.state !== 'current' ? button(installText, 'skill-install', { cls: 'outline', data: { target: s.id }, disabled: ui.busy }) : ''}
+            ${s.state === 'missing' || s.state === 'outdated' ? button(installText, 'skill-install', { cls: 'outline', data: { target: s.id }, disabled: ui.busy }) : ''}
             ${s.state === 'current' || s.state === 'outdated' ? button(d.removeBtn, 'skill-remove', { cls: 'danger', data: { target: s.id }, disabled: ui.busy }) : ''}
           </div>
         </div>`
@@ -1664,7 +1665,7 @@ function settingsIntegrationTab(snap: DashboardSnapshot, d: Dict): string {
     </div>
     <span class="faint">${esc(d.cliHint)}</span>
     <div class="row end">
-      ${intg.cli.state !== 'managed' ? button(d.cliInstallBtn(intg.cli.state === 'external'), 'cli-install', { cls: 'outline', disabled: ui.busy }) : ''}
+      ${intg.cli.state === 'missing' ? button(d.cliInstallBtn, 'cli-install', { cls: 'outline', disabled: ui.busy }) : ''}
       ${intg.cli.state === 'managed' ? button(d.removeBtn, 'cli-remove', { cls: 'danger', disabled: ui.busy }) : ''}
     </div>
   </div>`

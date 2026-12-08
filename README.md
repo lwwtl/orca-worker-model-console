@@ -139,11 +139,36 @@ The plugin automatically initializes a clean configuration from your locally dis
 
 ---
 
-## Privacy &amp; Security
+## Privacy, Local Data Access &amp; Security
 
 - **100% local-first**: All model preferences, Bot mappings, and panel state stay on your machine (`~/.orca/worker-model.json` and Orca's plugin storage).
+- **Local read-only model catalog discovery (temporary until Host API)**: While Orca does not yet expose an official Host API for model catalog discovery, the plugin reads the following local files strictly **read-only** solely to populate available agents and models in the UI — never modifying them and never transmitting their contents externally:
+  - Orca's internal SQLite model cache `agent-model-catalog.db` (opened with `{ readOnly: true }` under `~/Library/Application Support/orca/` on macOS, `%APPDATA%\orca\` on Windows, or `${XDG_CONFIG_HOME:-~/.config}/orca/` on Linux);
+  - `~/.claude/settings.json` (reads `modelPicker.options` for Claude models);
+  - `~/.codex/magpie-desktop-models.json` (read-only fallback when `agent-model-catalog.db` does not list Codex models).
+  - Once Orca provides an official Host API for model discovery, this plugin will migrate to that Host API.
 - **Encrypted relay key**: If you optionally configure a Claude Code API relay URL &amp; key, the key is stored exclusively in Orca's encrypted `secrets:own` store and sent only to your configured `GET <url>/v1/usage` endpoint.
+- **No overwrite of user-authored files**: Installing the optional Skill (`~/.agents/skills/worker-model/SKILL.md`, `~/.claude/skills/worker-model/SKILL.md`) or CLI wrapper (`~/.local/bin/worker-model`) refuses to overwrite existing unmanaged/external files.
 - **No telemetry, no analytics, no third-party dependencies**: Zero external npm packages; pure Node.js built-ins + Orca Plugin API.
+
+---
+
+## Uninstall &amp; Cleanup
+
+1. Before uninstalling the plugin in Orca, you can optionally click **Remove** in **Settings → Setup** to cleanly strip managed blocks from Bot `SOUL.md` files and remove any managed Skill or `~/.local/bin/worker-model` CLI wrapper you installed.
+2. After uninstalling the plugin, remove the synced MCP runtime script (`~/.orca/worker-model/mcp.mjs`):
+
+```sh
+# macOS / Linux
+rm -rf ~/.orca/worker-model
+```
+
+```powershell
+# Windows (PowerShell)
+Remove-Item -Recurse -Force "$env:USERPROFILE\.orca\worker-model"
+```
+
+If you also want to remove your saved model routing preferences, delete `~/.orca/worker-model.json`.
 
 ---
 
