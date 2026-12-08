@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -879,7 +879,7 @@ test('installSkill and installManagedCli refuse to overwrite unmanaged/external 
       const afterCliReinstall = installManagedCli()
       assert.equal(afterCliReinstall.state, 'managed')
 
-      // Unmanaged empty file is also protected (and missing skill can be freshly installed)
+      // Unmanaged empty file, directory, and dangling symlink are all protected
       uninstallSkill('claude')
       assert.equal(inspectSkillTargets('en').find((s) => s.id === 'claude')?.state, 'missing')
       installSkill('claude', 'en')
@@ -891,6 +891,31 @@ test('installSkill and installManagedCli refuse to overwrite unmanaged/external 
       assert.equal(inspectSkillTargets('en').find((s) => s.id === 'claude')?.state, 'unmanaged')
       assert.throws(() => installSkill('claude', 'en'), /不是插件托管文件/)
       assert.equal(readFileSync(claudeSkillPath, 'utf8'), '')
+
+      // Dangling symlink and directory at Skill / CLI paths are treated as unmanaged / external and never overwritten
+      rmSync(claudeSkillPath, { force: true })
+      symlinkSync('/nonexistent/custom-skill.md', claudeSkillPath)
+      assert.equal(inspectSkillTargets('en').find((s) => s.id === 'claude')?.state, 'unmanaged')
+      assert.throws(() => installSkill('claude', 'en'), /不是插件托管文件/)
+      assert.equal(lstatSync(claudeSkillPath).isSymbolicLink(), true)
+
+      rmSync(claudeSkillPath, { force: true })
+      mkdirSync(claudeSkillPath, { recursive: true })
+      assert.equal(inspectSkillTargets('en').find((s) => s.id === 'claude')?.state, 'unmanaged')
+      assert.throws(() => installSkill('claude', 'en'), /不是插件托管文件/)
+      assert.equal(lstatSync(claudeSkillPath).isDirectory(), true)
+
+      rmSync(cliPath, { force: true })
+      symlinkSync('/nonexistent/custom-cli', cliPath)
+      assert.equal(inspectCliStatus().state, 'external')
+      assert.throws(() => installManagedCli(), /并非插件托管版本/)
+      assert.equal(lstatSync(cliPath).isSymbolicLink(), true)
+
+      rmSync(cliPath, { force: true })
+      mkdirSync(cliPath, { recursive: true })
+      assert.equal(inspectCliStatus().state, 'external')
+      assert.throws(() => installManagedCli(), /并非插件托管版本/)
+      assert.equal(lstatSync(cliPath).isDirectory(), true)
     } finally {
       await worker.deactivate()
     }
@@ -909,7 +934,22 @@ test('botKey validation rejects path traversal and control characters across SOU
     writeFileSync(decoyOrcaSoul, '# Decoy Orca SOUL\n')
     writeFileSync(decoyHomeSoul, '# Decoy Home SOUL\n')
 
-    const invalidKeys = ['', '   ', '.', '..', '../SOUL.md', '../../SOUL.md', 'a/b', 'a\\b', 'bot\0evil', 'bot\nevil', '/etc/passwd', 'C:evil']
+    const invalidKeys = [
+      '',
+      '   ',
+      ' valid-bot',
+      'valid-bot ',
+      '.',
+      '..',
+      '../SOUL.md',
+      '../../SOUL.md',
+      'a/b',
+      'a\\b',
+      'bot\0evil',
+      'bot\nevil',
+      '/etc/passwd',
+      'C:evil'
+    ]
     for (const badKey of invalidKeys) {
       assert.throws(() => inspectBotSoulFile(badKey), /Invalid bot key|无效的 Bot 标识/)
       assert.throws(() => buildBotSoulBlock(badKey, 'en'), /Invalid bot key/)

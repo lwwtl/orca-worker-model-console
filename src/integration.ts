@@ -1,6 +1,6 @@
 // Bot、MCP 运行时、内嵌 CLI 与 Skill 托管接入：统一维护版本标记，支持安装、同步升级与干净卸载。
 import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { getLocalCliPath, getOrcaHome, getUserHome } from './config.ts'
 import type {
@@ -253,6 +253,7 @@ function assertSafeBotKey(botKey: string, locale: Locale = 'zh'): string {
   if (
     typeof botKey !== 'string' ||
     !trimmed ||
+    botKey !== trimmed ||
     trimmed === '.' ||
     trimmed === '..' ||
     botKey.includes('/') ||
@@ -271,7 +272,7 @@ function resolveBotSoulPath(botKey: string, locale: Locale = 'zh'): string {
   const botsRoot = resolve(join(getOrcaHome(), 'bots'))
   const botDir = resolve(botsRoot, safeKey)
   const rel = relative(botsRoot, botDir)
-  if (!rel || rel === '.' || rel === '..' || rel.startsWith('..') || isAbsolute(rel)) {
+  if (rel === '' || rel === '.' || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) {
     throw new Error(locale === 'en' ? `Invalid bot key [${String(botKey)}].` : `无效的 Bot 标识 [${String(botKey)}]。`)
   }
   return join(botDir, 'SOUL.md')
