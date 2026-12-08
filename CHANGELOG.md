@@ -2,6 +2,15 @@
 
 All notable changes to **Worker Model Console** are documented in this file.
 
+## [1.2.4] - 2026-12-08
+
+### Changed
+- **Managed routing rules v4 (strict fallback guardrails)**: Upgraded `MANAGED_VERSION` to `4` across Bot `SOUL.md` blocks and managed `SKILL.md` (`skills/worker-model/SKILL.md`), enforcing that every newly dispatched task must start on the primary model (never pre-emptively carrying over `fallback: true` / `--fallback` across tasks after transient errors such as `503`), and restricting fallback strictly to a single-retry for the current failed task on quota exhaustion or sustained unavailability while preserving `startFlags` / `reuseFlags` / `--with-dispatch`.
+- **Hardened `resolve_worker_model` MCP tool**: Tightened the `resolve_worker_model` tool description, `fallback` parameter schema description, CLI `--help` note, and returned `usingFallback` / `fallbackPolicy` guidance (also aligned UI hint in `src/i18n.ts` and `README*.md`).
+
+### Fixed
+- **Startup locale configuration race**: `locale.configure` now awaits `initStoragePromise` before applying `localePref`, preventing startup `loadLocale()` from overwriting an early locale switch.
+
 ## [1.2.3] - 2026-12-08
 
 ### Fixed
