@@ -1,11 +1,24 @@
 import { execFileSync } from 'node:child_process'
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync, chmodSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
-import { applyConfigAction, buildInitialConfig, DEFAULT_CONFIG, formatFlags, resolveEffectiveForBot } from './config.ts'
+import {
+  applyConfigAction,
+  buildInitialConfig,
+  DEFAULT_CONFIG,
+  formatFlags,
+  normalizeConfig,
+  resolveEffective,
+  resolveEffectiveForBot,
+  resolveFallback,
+  resolveKeepOpen,
+  resolveSetup,
+  resolveWorktree
+} from './config.ts'
 import { extractStderrSummary, resolveAgyBin, resolveOrcaBin } from './cli-exec.ts'
+import { discoverBotChats, parseBotChatsPayload } from './discovery.ts'
 import {
   buildBotSoulBlock,
   inspectBotSoulFile,
@@ -22,6 +35,7 @@ import {
 import {
   botDefaultShadowed,
   botHasOwnSetting,
+  chatDefaultShadowed,
   findQuotaPool,
   poolHeadline,
   poolRemainingPercent
@@ -979,9 +993,9 @@ test('botKey validation rejects path traversal and control characters across SOU
   })
 })
 
-test('v4 lossless upgrade from v3 SOUL.md and Skill, plus MCP resolve_worker_model fallback behavior', async () => {
+test('v5 lossless upgrade from v3/v4 SOUL.md and Skill, Codex vs MCP SOUL guidance, plus MCP resolve_worker_model fallback behavior', async () => {
   await withIsolatedEnv(async ({ home, orcaHome, configPath }) => {
-    assert.equal(MANAGED_VERSION, 4)
+    assert.equal(MANAGED_VERSION, 5)
 
     const prefix = '# Header Section\n\nCustom rule A: keep exact formatting.\n\n'
     const v3Block = [
@@ -996,15 +1010,26 @@ test('v4 lossless upgrade from v3 SOUL.md and Skill, plus MCP resolve_worker_mod
     writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'uuid-bot6', name: 'Bot 6', agent: 'claude' }))
     writeFileSync(join(botDir, 'SOUL.md'), `${prefix}${v3Block}${suffix}`, 'utf8')
 
-    // v3 Skill files (zh and en) should be detected as outdated and upgraded to v4
+    // v4 Codex bot should also be detected as outdated and upgraded with CLI-first Codex guidance
+    const codexBotDir = join(orcaHome, 'bots', 'codex-bot')
+    mkdirSync(codexBotDir, { recursive: true })
+    writeFileSync(join(codexBotDir, 'bot.json'), JSON.stringify({ id: 'uuid-codex', name: 'Codex Bot', agent: 'codex' }))
+    writeFileSync(
+      join(codexBotDir, 'SOUL.md'),
+      '<!-- orca-worker-model:start v4 zh -->\nold v4\n<!-- orca-worker-model:end -->\n',
+      'utf8'
+    )
+
+    // v3/v4 Skill files (zh and en) should be detected as outdated and upgraded to v5
     const agentsSkillDir = join(home, '.agents', 'skills', 'worker-model')
     const claudeSkillDir = join(home, '.claude', 'skills', 'worker-model')
     mkdirSync(agentsSkillDir, { recursive: true })
     mkdirSync(claudeSkillDir, { recursive: true })
     writeFileSync(join(agentsSkillDir, 'SKILL.md'), '<!-- orca-worker-model-skill:v3:zh -->\n# Old ZH Skill\n', 'utf8')
-    writeFileSync(join(claudeSkillDir, 'SKILL.md'), '<!-- orca-worker-model-skill:v3:en -->\n# Old EN Skill\n', 'utf8')
+    writeFileSync(join(claudeSkillDir, 'SKILL.md'), '<!-- orca-worker-model-skill:v4:en -->\n# Old EN Skill\n', 'utf8')
 
     assert.equal(inspectBotSoulFile('bot-6'), 'outdated')
+    assert.equal(inspectBotSoulFile('codex-bot'), 'outdated')
     assert.equal(inspectSkillTargets('zh').find((s) => s.id === 'agents')?.state, 'outdated')
     assert.equal(inspectSkillTargets('en').find((s) => s.id === 'claude')?.state, 'outdated')
 
@@ -1013,36 +1038,45 @@ test('v4 lossless upgrade from v3 SOUL.md and Skill, plus MCP resolve_worker_mod
     try {
       await worker.request('locale.configure', { pref: 'zh' })
       const afterSync = await worker.request('integration.syncAll', { includeUnwiredBots: false })
-      assert.equal(afterSync.bots[0].soulStatus, 'managed')
+      assert.equal(afterSync.bots.every((b) => b.soulStatus === 'managed'), true)
       assert.equal(afterSync.integration.skills.find((s) => s.id === 'agents')?.state, 'current')
 
       const updatedSoul = readFileSync(join(botDir, 'SOUL.md'), 'utf8')
-      const expectedV4Zh = buildBotSoulBlock('bot-6', 'zh')
-      assert.equal(updatedSoul, `${prefix}${expectedV4Zh}${suffix}`)
-      assert.ok(expectedV4Zh.startsWith('<!-- orca-worker-model:start v4 zh -->'))
-      assert.ok(expectedV4Zh.includes('startFlags'))
-      assert.ok(expectedV4Zh.includes('reuseFlags'))
-      assert.ok(expectedV4Zh.includes('--with-dispatch'))
-      assert.ok(expectedV4Zh.includes('503'))
-      assert.ok(expectedV4Zh.includes('配额耗尽'))
-      assert.equal(expectedV4Zh.includes('worktreeFlag'), false)
-      assert.equal(expectedV4Zh.includes('worker-model worktree'), false)
+      const expectedV5Zh = buildBotSoulBlock('bot-6', 'zh', 'claude')
+      assert.equal(updatedSoul, `${prefix}${expectedV5Zh}${suffix}`)
+      assert.ok(expectedV5Zh.startsWith('<!-- orca-worker-model:start v5 zh -->'))
+      assert.ok(expectedV5Zh.includes('startFlags'))
+      assert.ok(expectedV5Zh.includes('reuseFlags'))
+      assert.ok(expectedV5Zh.includes('--with-dispatch'))
+      assert.ok(expectedV5Zh.includes('chatContextMissing'))
+      assert.ok(expectedV5Zh.includes('503'))
+      assert.ok(expectedV5Zh.includes('配额耗尽'))
+      assert.equal(expectedV5Zh.includes('worktreeFlag'), false)
+      assert.equal(expectedV5Zh.includes('worker-model worktree'), false)
 
-      const v4EnBlock = buildBotSoulBlock('bot-6', 'en')
-      assert.ok(v4EnBlock.startsWith('<!-- orca-worker-model:start v4 en -->'))
-      assert.ok(v4EnBlock.includes('503'))
-      assert.ok(v4EnBlock.includes('quota exhaustion'))
-      assert.equal(v4EnBlock.includes('worktreeFlag'), false)
+      const updatedCodexSoul = readFileSync(join(codexBotDir, 'SOUL.md'), 'utf8')
+      assert.ok(updatedCodexSoul.includes('<!-- orca-worker-model:start v5 zh -->'))
+      assert.ok(updatedCodexSoul.includes('优先使用 CLI'))
+      assert.ok(updatedCodexSoul.includes('ORCA_AGENT_SESSION_ID'))
+
+      const v5EnBlock = buildBotSoulBlock('bot-6', 'en', 'claude')
+      assert.ok(v5EnBlock.startsWith('<!-- orca-worker-model:start v5 en -->'))
+      assert.ok(v5EnBlock.includes('503'))
+      assert.ok(v5EnBlock.includes('quota exhaustion'))
+      assert.ok(v5EnBlock.includes('chatContextMissing'))
+      assert.equal(v5EnBlock.includes('worktreeFlag'), false)
 
       const zhSkill = readFileSync(join(agentsSkillDir, 'SKILL.md'), 'utf8')
-      assert.ok(zhSkill.includes('<!-- orca-worker-model-skill:v4:zh -->'))
+      assert.ok(zhSkill.includes('<!-- orca-worker-model-skill:v5:zh -->'))
       assert.ok(zhSkill.includes('--with-dispatch --fallback'))
+      assert.ok(zhSkill.includes('chatContextMissing'))
       assert.ok(zhSkill.includes('503'))
 
       installSkill('claude', 'en')
       const enSkill = readFileSync(join(claudeSkillDir, 'SKILL.md'), 'utf8')
-      assert.ok(enSkill.includes('<!-- orca-worker-model-skill:v4:en -->'))
+      assert.ok(enSkill.includes('<!-- orca-worker-model-skill:v5:en -->'))
       assert.ok(enSkill.includes('--with-dispatch --fallback'))
+      assert.ok(enSkill.includes('chatContextMissing'))
       assert.ok(enSkill.includes('503'))
 
       // Verify MCP resolve_worker_model schema and primary vs fallback responses
@@ -1095,6 +1129,459 @@ test('v4 lossless upgrade from v3 SOUL.md and Skill, plus MCP resolve_worker_mod
       assert.ok(fallbackRes.fallbackPolicy.includes('Single-retry fallback active'))
     } finally {
       await worker.deactivate()
+    }
+  })
+})
+
+test('7-level chat resolution, 3-layer fallback/dispatch inheritance, pruning protection, and chatId safety', () => {
+  let cfg = structuredClone(DEFAULT_CONFIG)
+
+  // Chat-only rule protects bot from normalizeConfig pruning; title-only chat without rules is pruned
+  const withOrphan = normalizeConfig({
+    ...cfg,
+    bots: {
+      'bot-a': {
+        chats: {
+          'chat-orphan': { title: 'Only Title', updatedAt: '2026-12-09T00:00:00Z' },
+          'chat-valid': { title: 'Valid Chat', default: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' } },
+          __proto__: { default: { agent: 'evil' } }
+        }
+      },
+      __proto__: { default: { agent: 'evil' } }
+    }
+  })
+  assert.equal(Object.hasOwn(withOrphan.bots, '__proto__'), false)
+  assert.equal(withOrphan.bots['bot-a']?.chats?.['chat-orphan'], undefined)
+  assert.equal(withOrphan.bots['bot-a']?.chats?.['chat-valid']?.default?.model, 'gpt-6.2-sol')
+
+  // Reject invalid/unsafe chatId values (empty, whitespace, prototype pollution, control chars)
+  for (const badChatId of ['', '   ', ' chat-1', 'chat-1 ', 'chat 1', 'chat\n1', '__proto__', 'constructor', 'prototype']) {
+    assert.throws(
+      () =>
+        applyConfigAction(cfg, {
+          type: 'setChatDefault',
+          botKey: 'bot-1',
+          chatId: badChatId,
+          spec: { agent: 'claude', model: 'claude-sonnet-4-5' }
+        }),
+      /无效的聊天 ID/
+    )
+  }
+
+  // Build full 7-level stack
+  cfg = applyConfigAction(
+    cfg,
+    { type: 'setBotDefault', botKey: 'bot-1', spec: { agent: 'claude', model: 'bot-def-model' } },
+    '2026-12-09'
+  )
+  cfg = applyConfigAction(
+    cfg,
+    { type: 'setChatDefault', botKey: 'bot-1', chatId: 'chat-1', title: 'Refactor', spec: { agent: 'codex', model: 'chat-def-model' } },
+    '2026-12-09'
+  )
+  // Level 5: chat.default beats bot.default (6) & global.default (7)
+  let res = resolveEffective(cfg, { botKey: 'bot-1', chatId: 'chat-1', today: '2026-12-09' })
+  assert.equal(res.source, 'chat.default')
+  assert.equal(res.spec.model, 'chat-def-model')
+
+  // Level 4: global.override shadows chat.default
+  cfg = applyConfigAction(
+    cfg,
+    { type: 'setGlobalOverride', spec: { agent: 'antigravity', model: 'global-ov-model' }, mode: 'today' },
+    '2026-12-09'
+  )
+  res = resolveEffective(cfg, { botKey: 'bot-1', chatId: 'chat-1', today: '2026-12-09' })
+  assert.equal(res.source, 'global.override')
+  assert.equal(chatDefaultShadowed({ chatDefault: cfg.bots['bot-1'].chats!['chat-1'].default ?? null, chatOverrideActive: false, source: res.source }), true)
+
+  // Level 3: bot.override beats global.override & shadows chat.default
+  cfg = applyConfigAction(
+    cfg,
+    { type: 'setBotOverride', botKey: 'bot-1', spec: { agent: 'claude', model: 'bot-ov-model' }, mode: 'today' },
+    '2026-12-09'
+  )
+  res = resolveEffective(cfg, { botKey: 'bot-1', chatId: 'chat-1', today: '2026-12-09' })
+  assert.equal(res.source, 'bot.override')
+  assert.equal(chatDefaultShadowed({ chatDefault: cfg.bots['bot-1'].chats!['chat-1'].default ?? null, chatOverrideActive: false, source: res.source }), true)
+
+  // Level 2: chat.override beats bot.override & global.override, and expires cleanly
+  cfg = applyConfigAction(
+    cfg,
+    {
+      type: 'setChatOverride',
+      botKey: 'bot-1',
+      chatId: 'chat-1',
+      spec: { agent: 'antigravity', model: 'chat-ov-model', effort: 'high' },
+      mode: 'date',
+      expires: '2026-12-10'
+    },
+    '2026-12-09'
+  )
+  res = resolveEffective(cfg, { botKey: 'bot-1', chatId: 'chat-1', today: '2026-12-10' })
+  assert.equal(res.source, 'chat.override')
+  assert.equal(res.spec.model, 'chat-ov-model')
+
+  // Level 1: explicit turn beats chat.override
+  res = resolveEffective(cfg, {
+    botKey: 'bot-1',
+    chatId: 'chat-1',
+    explicit: { agent: 'codex', model: 'explicit-model' },
+    today: '2026-12-10'
+  })
+  assert.equal(res.source, 'explicit')
+  assert.equal(res.spec.model, 'explicit-model')
+
+  // On 2026-12-11 all today/date overrides expire -> returns to chat.default
+  res = resolveEffective(cfg, { botKey: 'bot-1', chatId: 'chat-1', today: '2026-12-11' })
+  assert.equal(res.source, 'chat.default')
+
+  // 3-layer inheritance for fallback & dispatch policies
+  cfg = applyConfigAction(cfg, { type: 'setBotFallback', botKey: 'bot-1', spec: { agent: 'claude', model: 'bot-fb' } })
+  cfg = applyConfigAction(cfg, { type: 'setChatFallback', botKey: 'bot-1', chatId: 'chat-1', spec: { agent: 'antigravity', model: 'chat-fb' } })
+  cfg = applyConfigAction(cfg, { type: 'setBotWorktree', botKey: 'bot-1', worktree: 'new-child' })
+  cfg = applyConfigAction(cfg, { type: 'setChatWorktree', botKey: 'bot-1', chatId: 'chat-1', worktree: 'new-top-level' })
+  cfg = applyConfigAction(cfg, { type: 'setChatKeepOpen', botKey: 'bot-1', chatId: 'chat-1', keepOpen: true })
+  cfg = applyConfigAction(cfg, { type: 'setChatSetup', botKey: 'bot-1', chatId: 'chat-1', setup: 'skip' })
+
+  assert.deepEqual(resolveFallback(cfg, 'bot-1', 'chat-1'), { spec: { agent: 'antigravity', model: 'chat-fb' }, source: 'chat' })
+  assert.deepEqual(resolveFallback(cfg, 'bot-1', 'other-chat'), { spec: { agent: 'claude', model: 'bot-fb' }, source: 'bot' })
+  assert.deepEqual(resolveWorktree(cfg, 'bot-1', 'chat-1'), { policy: 'new-top-level', source: 'chat' })
+  assert.deepEqual(resolveWorktree(cfg, 'bot-1', 'other-chat'), { policy: 'new-child', source: 'bot' })
+  assert.deepEqual(resolveKeepOpen(cfg, 'bot-1', 'chat-1'), { value: true, source: 'chat' })
+  assert.deepEqual(resolveSetup(cfg, 'bot-1', 'chat-1'), { policy: 'skip', source: 'chat' })
+
+  // resetAllOverrides clears global/bot/chat overrides while preserving chat.default and chat dispatch policies
+  cfg = applyConfigAction(cfg, { type: 'resetAllOverrides' }, '2026-12-09')
+  assert.equal(cfg.override, null)
+  assert.equal(cfg.bots['bot-1'].override, undefined)
+  assert.equal(cfg.bots['bot-1'].chats!['chat-1'].override, undefined)
+  assert.equal(cfg.bots['bot-1'].chats!['chat-1'].default?.model, 'chat-def-model')
+  assert.equal(cfg.bots['bot-1'].chats!['chat-1'].worktree, 'new-top-level')
+})
+
+test('MCP and CLI chat awareness, ORCA_AGENT_SESSION_ID auto-detection, and chatContextMissing guardrail', async () => {
+  await withIsolatedEnv(async ({ orcaHome, configPath }) => {
+    const botDir = join(orcaHome, 'bots', 'bot-1')
+    mkdirSync(botDir, { recursive: true })
+    writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'uuid-bot1', name: 'Ops Bot', agent: 'antigravity' }))
+
+    const host = mockHost()
+    const worker = await mountWorker(main, { host })
+    await worker.request('state.get')
+    await worker.deactivate()
+
+    const syncedMcp = join(orcaHome, 'worker-model', 'mcp.mjs')
+
+    // 1. Seed a chat-specific default & dispatch policy via MCP set_worker_model with chat: "current"
+    const seedWithEnv = execFileSync('node', [syncedMcp, '--mcp'], {
+      input: `${[
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } },
+        {
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: {
+            name: 'set_worker_model',
+            arguments: {
+              bot: 'bot-1',
+              chat: 'current',
+              agent: 'codex',
+              model: 'gpt-6.2-sol',
+              effort: 'high',
+              scope: 'default',
+              worktree: 'new-top-level',
+              keepOpen: true
+            }
+          }
+        },
+        {
+          jsonrpc: '2.0',
+          id: 3,
+          method: 'tools/call',
+          params: { name: 'resolve_worker_model', arguments: { bot: 'bot-1' } }
+        }
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      encoding: 'utf8',
+      env: { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath, ORCA_AGENT_SESSION_ID: 'chat-alpha' }
+    })
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { result?: { isError?: boolean; content?: Array<{ text: string }> } })
+
+    const setRes = JSON.parse(seedWithEnv[1].result?.content?.[0]?.text ?? '{}') as {
+      ok: boolean
+      chatId: string
+      chatSource: string
+      source: string
+    }
+    assert.equal(setRes.ok, true)
+    assert.equal(setRes.chatId, 'chat-alpha')
+    assert.equal(setRes.chatSource, 'env')
+    assert.equal(setRes.source, 'chat.default')
+
+    const resolveEnvRes = JSON.parse(seedWithEnv[2].result?.content?.[0]?.text ?? '{}') as {
+      chatId: string
+      chatSource: string
+      chatContextMissing: boolean
+      source: string
+      startFlags: string
+      worktreeSource: string
+      keepOpenSource: string
+    }
+    assert.equal(resolveEnvRes.chatId, 'chat-alpha')
+    assert.equal(resolveEnvRes.chatSource, 'env')
+    assert.equal(resolveEnvRes.chatContextMissing, false)
+    assert.equal(resolveEnvRes.source, 'chat.default')
+    assert.equal(resolveEnvRes.worktreeSource, 'chat')
+    assert.equal(resolveEnvRes.keepOpenSource, 'chat')
+    assert.equal(resolveEnvRes.startFlags, '--agent codex --model gpt-6.2-sol --effort high --worktree new-top-level --keep-open')
+
+    // 2. Without ORCA_AGENT_SESSION_ID (Codex/shared MCP) and without explicit chat -> MUST warn chatContextMissing: true
+    const cleanEnv = { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    delete cleanEnv.ORCA_AGENT_SESSION_ID
+
+    const noEnvMcp = execFileSync('node', [syncedMcp, '--mcp'], {
+      input: `${[
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot-1' } } },
+        { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot-1', chat: 'chat-alpha' } } },
+        { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'set_worker_model', arguments: { bot: 'bot-1', chat: 'current', agent: 'claude' } } }
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      encoding: 'utf8',
+      env: cleanEnv
+    })
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { result?: { isError?: boolean; content?: Array<{ text: string }> } })
+
+    const missingResp = noEnvMcp[1].result
+    const missingJson = JSON.parse(missingResp?.content?.[0]?.text ?? '{}') as {
+      chatId: string | null
+      chatSource: string
+      chatContextMissing: boolean
+      warning: string | null
+      recommendedCli: string
+    }
+    assert.equal(missingJson.chatId, null)
+    assert.equal(missingJson.chatSource, 'none')
+    assert.equal(missingJson.chatContextMissing, true)
+    assert.ok(missingJson.warning?.includes('$(worker-model flags --bot bot-1 --with-dispatch)'))
+    assert.ok(missingJson.warning?.includes('$ORCA_AGENT_SESSION_ID'))
+    assert.ok((missingResp?.content?.length ?? 0) >= 2 && missingResp?.content?.[1]?.text.includes('ORCA_AGENT_SESSION_ID'))
+
+    // Passing explicit chat arg works even without env
+    const argJson = JSON.parse(noEnvMcp[2].result?.content?.[0]?.text ?? '{}') as {
+      chatId: string
+      chatSource: string
+      chatContextMissing: boolean
+      source: string
+    }
+    assert.equal(argJson.chatId, 'chat-alpha')
+    assert.equal(argJson.chatSource, 'arg')
+    assert.equal(argJson.chatContextMissing, false)
+    assert.equal(argJson.source, 'chat.default')
+
+    // set_worker_model with chat: "current" without ORCA_AGENT_SESSION_ID must error cleanly, never fall back to bot/global
+    assert.equal(noEnvMcp[3].result?.isError, true)
+    assert.ok(noEnvMcp[3].result?.content?.[0]?.text.includes('ORCA_AGENT_SESSION_ID'))
+
+    // 3. CLI flags reads ORCA_AGENT_SESSION_ID automatically and --chat overrides it
+    const cliEnvFlags = execFileSync('node', [syncedMcp, 'flags', '--bot', 'bot-1', '--with-dispatch'], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, ORCA_AGENT_SESSION_ID: 'chat-alpha' }
+    }).trim()
+    assert.equal(cliEnvFlags, '--agent codex --model gpt-6.2-sol --effort high --worktree new-top-level --keep-open')
+
+    // CLI write without --chat does NOT accidentally write to ORCA_AGENT_SESSION_ID chat
+    execFileSync('node', [syncedMcp, 'use', 'claude', 'claude-sonnet-4-5', 'high', '--bot', 'bot-1', '--today'], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, ORCA_AGENT_SESSION_ID: 'chat-alpha' }
+    })
+    const afterBotUse = JSON.parse(readFileSync(configPath, 'utf8')) as {
+      bots: Record<string, { override?: { model?: string }; chats?: Record<string, { override?: unknown }> }>
+    }
+    assert.equal(afterBotUse.bots['bot-1'].override?.model, 'claude-sonnet-4-5')
+    assert.equal(afterBotUse.bots['bot-1'].chats?.['chat-alpha']?.override, undefined)
+
+    // CLI write with --current-chat targets ORCA_AGENT_SESSION_ID chat
+    execFileSync('node', [syncedMcp, 'use', 'antigravity', 'gemini-4-neon', 'high', '--bot', 'bot-1', '--current-chat', '--today'], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, ORCA_AGENT_SESSION_ID: 'chat-alpha' }
+    })
+    const cliChatOverride = execFileSync('node', [syncedMcp, 'flags', '--bot', 'bot-1'], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, ORCA_AGENT_SESSION_ID: 'chat-alpha' }
+    }).trim()
+    assert.equal(cliChatOverride, '--agent antigravity --model gemini-4-neon --effort high')
+
+    // clear_worker_model_override with chat: "current" clears chat.override -> falls back to active bot.override (level 3)
+    execFileSync('node', [syncedMcp, '--mcp'], {
+      input: `${[
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'clear_worker_model_override', arguments: { bot: 'bot-1', chat: 'current' } } }
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      encoding: 'utf8',
+      env: { ...cleanEnv, ORCA_AGENT_SESSION_ID: 'chat-alpha' }
+    })
+    const afterChatClear = execFileSync('node', [syncedMcp, 'flags', '--bot', 'bot-1'], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, ORCA_AGENT_SESSION_ID: 'chat-alpha' }
+    }).trim()
+    assert.equal(afterChatClear, '--agent claude --model claude-sonnet-4-5 --effort high')
+
+    // Clearing bot.override then restores chat.default (level 5)
+    execFileSync('node', [syncedMcp, '--mcp'], {
+      input: `${[
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'clear_worker_model_override', arguments: { bot: 'bot-1' } } }
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      encoding: 'utf8',
+      env: { ...cleanEnv, ORCA_AGENT_SESSION_ID: 'chat-alpha' }
+    })
+    const afterBotClear = execFileSync('node', [syncedMcp, 'flags', '--bot', 'bot-1'], {
+      encoding: 'utf8',
+      env: { ...cleanEnv, ORCA_AGENT_SESSION_ID: 'chat-alpha' }
+    }).trim()
+    assert.equal(afterBotClear, '--agent codex --model gpt-6.2-sol --effort high')
+
+    // CLI rejects --current-chat without env and rejects empty/unsafe --chat
+    assert.throws(() =>
+      execFileSync('node', [syncedMcp, 'use', 'claude', 'claude-sonnet-4-5', '--bot', 'bot-1', '--current-chat'], {
+        encoding: 'utf8',
+        env: cleanEnv,
+        stdio: 'pipe'
+      })
+    )
+    assert.throws(() =>
+      execFileSync('node', [syncedMcp, 'flags', '--bot', 'bot-1', '--chat', '__proto__'], {
+        encoding: 'utf8',
+        env: cleanEnv,
+        stdio: 'pipe'
+      })
+    )
+  })
+})
+
+test('discoverBotChats strips large payloads, uses botUuid, caches for 30s, and syncs titles without deleting closed chats', async () => {
+  const trimmed = parseBotChatsPayload([
+    {
+      id: 'chat-open',
+      title: 'Open Thread',
+      home: true,
+      lastActivityAt: 1700000000,
+      lastAsked: 'very long prompt text',
+      lastSaid: 'very long assistant reply',
+      closed: false
+    },
+    {
+      id: 'chat-closed',
+      title: 'Closed Thread',
+      closed: true
+    }
+  ])
+  assert.deepEqual(trimmed, [{ id: 'chat-open', title: 'Open Thread', home: true, lastActivityAt: 1700000000 }])
+  assert.equal('lastAsked' in trimmed[0], false)
+  assert.equal('lastSaid' in trimmed[0], false)
+
+  await withIsolatedEnv(async ({ home, orcaHome, configPath }) => {
+    const botDir = join(orcaHome, 'bots', 'bot-dup')
+    mkdirSync(botDir, { recursive: true })
+    writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'uuid-real-123', name: 'Duplicate Name', agent: 'claude' }))
+
+    const logFile = join(home, 'orca-calls.log')
+    const mockOrca = join(home, 'mock-orca.mjs')
+    writeFileSync(
+      mockOrca,
+      [
+        '#!/usr/bin/env node',
+        "import { appendFileSync } from 'node:fs'",
+        `appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(process.argv.slice(2)) + '\\n')`,
+        "const args = process.argv.slice(2)",
+        "if (args[0] === 'bot' && args[1] === 'list') {",
+        "  process.stdout.write(JSON.stringify({ ok: true, result: { bots: [{ id: 'uuid-real-123', name: 'Duplicate Name', agent: 'claude', paused: false, chats: { count: 1 } }] } }))",
+        "} else if (args[0] === 'agent' && args[1] === 'installed') {",
+        "  process.stdout.write(JSON.stringify({ ok: true, result: { agents: [] } }))",
+        "} else if (args[0] === 'bot' && args[1] === 'chats') {",
+        "  process.stdout.write(JSON.stringify({ ok: true, result: { chats: [{ id: 'chat-1', title: 'Renamed Chat', home: true, lastActivityAt: 1234, lastAsked: 'x', lastSaid: 'y', closed: false }] } }))",
+        '} else { process.stdout.write(JSON.stringify({ ok: true, result: {} })) }'
+      ].join('\n'),
+      'utf8'
+    )
+    chmodSync(mockOrca, 0o755)
+
+    const savedCli = process.env.ORCA_CLI_COMMAND
+    process.env.ORCA_CLI_COMMAND = mockOrca
+    try {
+      const direct = await discoverBotChats('uuid-real-123')
+      assert.equal(direct.error, null)
+      assert.equal(direct.chats.length, 1)
+
+      const host = mockHost()
+      const worker = await mountWorker(main, { host })
+      try {
+        // Seed two chat rules: chat-1 (stale title) and chat-archived (closed/not in active list)
+        await worker.request('config.apply', {
+          type: 'setChatDefault',
+          botKey: 'bot-dup',
+          chatId: 'chat-1',
+          title: 'Old Title',
+          spec: { agent: 'codex', model: 'gpt-6.2-sol' }
+        })
+        const snapSeeded = await worker.request('config.apply', {
+          type: 'setChatDefault',
+          botKey: 'bot-dup',
+          chatId: 'chat-archived',
+          title: 'Archived Chat',
+          spec: { agent: 'claude', model: 'claude-sonnet-4-5' }
+        })
+        assert.equal(snapSeeded.chatRuleCount, 2)
+        assert.equal(snapSeeded.bots[0].chatRuleCount, 2)
+
+        // First bot.chats RPC calls `orca bot chats --bot uuid-real-123 --json` and syncs title
+        const chatsRes1 = await worker.request('bot.chats', { botKey: 'bot-dup' })
+        assert.equal(chatsRes1.supported, true)
+        assert.equal(chatsRes1.botUuid, 'uuid-real-123')
+        assert.equal(chatsRes1.chats[0].title, 'Renamed Chat')
+
+        // Second call within TTL hits memory cache without spawning CLI again
+        const callsBefore = readFileSync(logFile, 'utf8').trim().split('\n').filter((l) => l.includes('"chats"')).length
+        await worker.request('bot.chats', { botKey: 'bot-dup' })
+        const callsAfterCache = readFileSync(logFile, 'utf8').trim().split('\n').filter((l) => l.includes('"chats"')).length
+        assert.equal(callsAfterCache, callsBefore)
+
+        // force: true bypasses cache
+        await worker.request('bot.chats', { botKey: 'bot-dup', force: true })
+        const callsAfterForce = readFileSync(logFile, 'utf8').trim().split('\n').filter((l) => l.includes('"chats"')).length
+        assert.equal(callsAfterForce, callsBefore + 1)
+
+        // Verify CLI received botUuid (uuid-real-123), NOT botKey or duplicate name
+        const chatCalls = readFileSync(logFile, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l) as string[])
+          .filter((a) => a[0] === 'bot' && a[1] === 'chats')
+        assert.ok(chatCalls.every((a) => a.includes('uuid-real-123') && !a.includes('bot-dup') && !a.includes('Duplicate Name')))
+
+        // Verify chat-1 title was silently synced and chat-archived was NOT deleted
+        const savedCfg = JSON.parse(readFileSync(configPath, 'utf8')) as {
+          bots: Record<string, { chats?: Record<string, { title?: string }> }>
+        }
+        assert.equal(savedCfg.bots['bot-dup'].chats?.['chat-1']?.title, 'Renamed Chat')
+        assert.equal(savedCfg.bots['bot-dup'].chats?.['chat-archived']?.title, 'Archived Chat')
+      } finally {
+        await worker.deactivate()
+      }
+    } finally {
+      if (savedCli === undefined) delete process.env.ORCA_CLI_COMMAND
+      else process.env.ORCA_CLI_COMMAND = savedCli
     }
   })
 })

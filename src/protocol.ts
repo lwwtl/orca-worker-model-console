@@ -5,6 +5,7 @@ export type LocalePref = 'auto' | Locale
 export type WorktreePolicy = 'auto' | 'new-child' | 'new-top-level'
 export type SetupPolicy = 'inherit' | 'run' | 'skip'
 export type AccountProviderId = 'codex' | 'claude' | 'antigravity'
+export type ScopeLevel = 'chat' | 'bot' | 'global'
 
 export type ManagedAccountView = {
   /** 传给 `orca account select --account` 的标识（账号 UUID 或 `'system'`）。 */
@@ -36,16 +37,28 @@ export type OverrideSpec = ModelSpec & {
   note?: string
 }
 
-export type BotOverrideConfig = {
+export type OverrideScopeConfig = {
   default?: ModelSpec
   override?: OverrideSpec | null
   fallback?: ModelSpec
-  /** 单 Bot 新建子 Worker 工作区的挂载位置策略；缺省时跟随全局 worktree 设置。 */
+  /** 新建子 Worker 工作区的挂载位置策略；缺省时沿用上层设置。 */
   worktree?: WorktreePolicy
-  /** 单 Bot 子 Worker 完工后是否保留工作区/终端（--keep-open）；缺省时跟随全局。 */
+  /** 子 Worker 完工后是否保留工作区/终端（--keep-open）；缺省时沿用上层设置。 */
   keepOpen?: boolean
-  /** 单 Bot 新建工作区的 setup hook 策略（--setup）；缺省时跟随全局。 */
+  /** 新建工作区的 setup hook 策略（--setup）；缺省时沿用上层设置。 */
   setup?: SetupPolicy
+}
+
+export type ChatOverrideConfig = OverrideScopeConfig & {
+  /** 仅用于面板展示的聊天标题缓存（不作为配置有效性依据）。 */
+  title?: string
+  /** 最近一次更新该聊天配置的时间戳（ISO 字符串）。 */
+  updatedAt?: string
+}
+
+export type BotOverrideConfig = OverrideScopeConfig & {
+  /** 按聊天（chatId）独立配置的覆盖、默认、回退与派发策略。 */
+  chats?: Record<string, ChatOverrideConfig>
 }
 
 export type WorkerModelConfig = {
@@ -90,8 +103,11 @@ export type DiscoveredAgent = {
 }
 
 export type ResolutionSource =
+  | 'explicit'
+  | 'chat.override'
   | 'bot.override'
   | 'global.override'
+  | 'chat.default'
   | 'bot.default'
   | 'global.default'
 
@@ -122,6 +138,47 @@ export type IntegrationStatus = {
   managedVersion: number
 }
 
+export type DiscoveredChat = {
+  id: string
+  title: string
+  home: boolean
+  lastActivityAt: number | null
+}
+
+export type BotChatsResult = {
+  botKey: string
+  botUuid: string | null
+  supported: boolean
+  chats: DiscoveredChat[]
+  cachedAt: number
+  error: string | null
+}
+
+export type ConfiguredChatView = {
+  chatId: string
+  title: string | null
+  updatedAt: string | null
+  effective: OverrideSpec
+  source: ResolutionSource
+  flags: string
+  chatDefault: ModelSpec | null
+  chatOverride: OverrideSpec | null
+  chatOverrideActive: boolean
+  chatFallback: ModelSpec | null
+  fallback: ModelSpec
+  fallbackSource: ScopeLevel
+  worktree: WorktreePolicy
+  worktreeSource: ScopeLevel
+  chatWorktree: WorktreePolicy | null
+  keepOpen: boolean
+  keepOpenSource: ScopeLevel
+  chatKeepOpen: boolean | null
+  setup: SetupPolicy
+  setupSource: ScopeLevel
+  chatSetup: SetupPolicy | null
+  defaultShadowed: boolean
+}
+
 export type DiscoveredBotView = {
   /** Folder key under ~/.orca/bots (used by MCP `bot` arg and `worker-model flags --bot <key>`). */
   key: string
@@ -145,6 +202,9 @@ export type DiscoveredBotView = {
   botDefault: ModelSpec | null
   botOverride: OverrideSpec | null
   botOverrideActive: boolean
+  botFallback: ModelSpec | null
+  fallback: ModelSpec
+  fallbackSource: 'bot' | 'global'
   worktree: WorktreePolicy
   worktreeSource: 'bot' | 'global'
   botWorktree: WorktreePolicy | null
@@ -154,28 +214,47 @@ export type DiscoveredBotView = {
   setup: SetupPolicy
   setupSource: 'bot' | 'global'
   botSetup: SetupPolicy | null
+  chats: ConfiguredChatView[]
+  chatRuleCount: number
 }
 
-/** 该 Bot 是否存在独立配置（含单 Bot 模型覆盖、专属默认或独立派发策略）。 */
+/** 该 Bot 是否存在独立配置（含单 Bot 模型覆盖、专属默认、回退、独立派发策略或聊天级独立规则）。 */
 export function botHasOwnSetting(
   bot: Pick<DiscoveredBotView, 'botOverrideActive' | 'botDefault'> & {
+    botFallback?: ModelSpec | null
     botWorktree?: WorktreePolicy | null
     botKeepOpen?: boolean | null
     botSetup?: SetupPolicy | null
+    chatRuleCount?: number
+    chats?: readonly unknown[]
   }
 ): boolean {
   return (
     bot.botOverrideActive ||
     bot.botDefault !== null ||
+    Boolean(bot.botFallback) ||
     Boolean(bot.botWorktree) ||
-    bot.botKeepOpen !== undefined && bot.botKeepOpen !== null ||
-    Boolean(bot.botSetup)
+    (bot.botKeepOpen !== undefined && bot.botKeepOpen !== null) ||
+    Boolean(bot.botSetup) ||
+    (typeof bot.chatRuleCount === 'number' && bot.chatRuleCount > 0) ||
+    (Array.isArray(bot.chats) && bot.chats.length > 0)
   )
 }
 
 /** 该 Bot 的专属默认是否正被全局覆盖暂时压住。 */
 export function botDefaultShadowed(bot: Pick<DiscoveredBotView, 'botDefault' | 'botOverrideActive' | 'source'>): boolean {
   return bot.botDefault !== null && !bot.botOverrideActive && bot.source === 'global.override'
+}
+
+/** 该聊天的专属默认是否正被更高优先级的 Bot 覆盖或全局覆盖暂时压住。 */
+export function chatDefaultShadowed(
+  chat: Pick<ConfiguredChatView, 'chatDefault' | 'chatOverrideActive' | 'source'>
+): boolean {
+  return (
+    chat.chatDefault !== null &&
+    !chat.chatOverrideActive &&
+    (chat.source === 'bot.override' || chat.source === 'global.override' || chat.source === 'explicit')
+  )
 }
 
 export type QuotaProviderId = 'antigravity' | 'codex' | 'relay'
@@ -310,6 +389,8 @@ export type DashboardSnapshot = {
   accounts: ProviderAccountsState
   fallbackFlags: string
   bots: DiscoveredBotView[]
+  chatRuleCount: number
+  activeChatOverrideCount: number
   agents: DiscoveredAgent[]
   integration: IntegrationStatus
   discoveryWarnings: string[]
@@ -333,9 +414,19 @@ export type ConfigAction =
   | { type: 'setBotOverride'; botKey: string; spec: ModelSpec; mode: OverrideMode; expires?: string; note?: string }
   | { type: 'clearBotOverride'; botKey: string }
   | { type: 'setBotDefault'; botKey: string; spec: ModelSpec | null }
+  | { type: 'setBotFallback'; botKey: string; spec: ModelSpec | null }
   | { type: 'setBotWorktree'; botKey: string; worktree: WorktreePolicy | null }
   | { type: 'setBotKeepOpen'; botKey: string; keepOpen: boolean | null }
   | { type: 'setBotSetup'; botKey: string; setup: SetupPolicy | null }
+  | { type: 'setChatOverride'; botKey: string; chatId: string; title?: string; spec: ModelSpec; mode: OverrideMode; expires?: string; note?: string }
+  | { type: 'clearChatOverride'; botKey: string; chatId: string }
+  | { type: 'setChatDefault'; botKey: string; chatId: string; title?: string; spec: ModelSpec | null }
+  | { type: 'setChatFallback'; botKey: string; chatId: string; title?: string; spec: ModelSpec | null }
+  | { type: 'setChatWorktree'; botKey: string; chatId: string; title?: string; worktree: WorktreePolicy | null }
+  | { type: 'setChatKeepOpen'; botKey: string; chatId: string; title?: string; keepOpen: boolean | null }
+  | { type: 'setChatSetup'; botKey: string; chatId: string; title?: string; setup: SetupPolicy | null }
+  | { type: 'clearChatConfig'; botKey: string; chatId: string }
+  | { type: 'syncChatTitles'; botKey: string; titles: Record<string, string> }
   | { type: 'resetAllOverrides' }
   | { type: 'savePreset'; name: string; spec: ModelSpec }
   | { type: 'deletePreset'; name: string }
@@ -358,6 +449,7 @@ declare module 'orca' {
     'integration.soulPreview': { input: { botKey: string }; output: { block: string; status: BotSoulStatus } }
     'integration.syncAll': { input: { includeUnwiredBots?: boolean }; output: DashboardSnapshot }
     'account.select': { input: { agent: AccountProviderId; account: string }; output: DashboardSnapshot }
+    'bot.chats': { input: { botKey: string; force?: boolean }; output: BotChatsResult }
     'update.ack': { output: DashboardSnapshot }
   }
   interface PluginPanelEvents {

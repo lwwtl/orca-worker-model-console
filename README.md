@@ -46,12 +46,17 @@ When running multiple Orca Bots that dispatch sub-workers (`orca orchestration w
   - **Today** — overrides until the end of today, auto-restores tomorrow.
   - **Until date** — overrides through an inclusive `YYYY-MM-DD` date.
   - **Pin override** — stays active over defaults until manually cleared.
-  - **Set default** — updates the baseline default (globally or per Bot) cleanly.
-- **4-Level Resolution Precedence**:
+  - **Set default** — updates the baseline default (globally, per Bot, or per Chat) cleanly.
+- **Per-Chat Model & Dispatch Rules (7-Level Resolution Precedence)**:
   1. Owner's explicit model request for the current turn
-  2. Per-bot override (today / until date / pinned)
-  3. Global override (today / until date / pinned)
-  4. Per-bot default → Global default
+  2. Per-chat override (today / until date / pinned)
+  3. Per-bot override (today / until date / pinned)
+  4. Global override (today / until date / pinned)
+  5. Per-chat default
+  6. Per-bot default
+  7. Global default
+  - `fallback` and dispatch policies (`--worktree`, `--keep-open`, `--setup`) follow `chat` → `bot` → `global`.
+  - **Engine-aware MCP & CLI routing**: Antigravity and Claude Bots inherit `ORCA_AGENT_SESSION_ID` into the MCP process so `resolve_worker_model` detects the active chat automatically; **Codex** only injects `ORCA_AGENT_SESSION_ID` into shell subprocesses, so Codex Bots use CLI `$(worker-model flags --bot <key> --with-dispatch)` (and if an MCP caller omits `chat` without `ORCA_AGENT_SESSION_ID` while chat rules exist, `resolve_worker_model` returns `chatContextMissing: true` with an explicit warning instead of falling back silently).
 - **Zero-Dependency Built-in MCP Server (`worker-model`)**: Automatically declared via `contributes.mcpServers` in Orca (`Settings → MCP servers → From plugins`) and auto-synced to `~/.orca/worker-model/mcp.mjs`. Works out of the box on macOS, Linux, and Windows.
 - **One-Click Integration Center (`Settings → Setup`)**:
   - **Bot `SOUL.md` Managed Rules**: Versioned HTML marker blocks with live preview, one-click batch upgrade/wire for all online Bots, and clean removal without touching existing rules.
@@ -88,10 +93,10 @@ Once enabled, the `worker-model` MCP server exposes four tools directly to your 
 
 | Tool | Purpose |
 | --- | --- |
-| `resolve_worker_model` | Resolve the active `--agent / --model / --effort` flags (plus fallback) for a given `bot` or globally. Always starts new tasks on the primary model; `fallback=true` is strictly for single-task retry on quota exhaustion or sustained unavailability. |
-| `get_worker_model_status` | Inspect active global model, default, fallback, overrides, presets, and per-bot effective models. |
-| `set_worker_model` | Switch global or per-bot model with `scope`: `"today"`, `"date"`, `"locked"`, or `"default"`, or by `preset`. |
-| `clear_worker_model_override` | Clear global override, a single Bot override (optionally its Bot default), or all overrides at once. |
+| `resolve_worker_model` | Resolve the active `--agent / --model / --effort` flags (plus fallback) for a given `bot` / `chat` (auto-reading `ORCA_AGENT_SESSION_ID` when available, and returning `chatContextMissing: true` with a warning if env is absent while chat rules exist). Always starts new tasks on the primary model; `fallback=true` is strictly for single-task retry on quota exhaustion or sustained unavailability. |
+| `get_worker_model_status` | Inspect active global model, default, fallback, overrides, presets, per-bot effective models, and per-chat rules. |
+| `set_worker_model` | Switch global, per-bot, or per-chat (`chat: "<id>"` or `"current"`) model with `scope`: `"today"`, `"date"`, `"locked"`, or `"default"`, or by `preset`, plus dispatch policies. |
+| `clear_worker_model_override` | Clear global override, a single Bot or Chat override (optionally its default), or all overrides at once. |
 
 ### Optional CLI Usage
 
@@ -99,16 +104,20 @@ If you install the managed CLI wrapper from **Settings → Setup**, you can also
 
 ```sh
 worker-model flags --bot my-bot --with-dispatch
+worker-model flags --bot my-bot --chat <chatId> --with-dispatch
 worker-model flags --bot my-bot --with-dispatch --reuse
 worker-model flags --bot my-bot --fallback
 worker-model worktree set new-child
-worker-model keep-open set on
+worker-model keep-open set on --bot my-bot --current-chat
 worker-model setup set skip --bot reviewer
 worker-model show --json
 worker-model use claude claude-opus-4-5 high --today --note "refactor"
+worker-model use codex gpt-5.2-codex max --bot reviewer --chat <chatId> --today
 worker-model default antigravity gemini-2.5-pro high
 worker-model reset --all
 ```
+
+> Read commands (`flags`, `dispatch-flags`, `worktree`, `keep-open`, `setup`, `show`) automatically read `ORCA_AGENT_SESSION_ID` when `--chat` is omitted; write commands (`use`, `default`, `fallback`, `reset`, `* set`) only target a chat when `--chat <id>` or `--current-chat` is explicitly passed.
 
 ---
 
@@ -141,7 +150,8 @@ The plugin automatically initializes a clean configuration from your locally dis
 
 ## Privacy, Local Data Access &amp; Security
 
-- **100% local-first**: All model preferences, Bot mappings, and panel state stay on your machine (`~/.orca/worker-model.json` and Orca's plugin storage).
+- **100% local-first**: All model preferences, Bot/Chat mappings, and panel state stay on your machine (`~/.orca/worker-model.json` and Orca's plugin storage).
+- **On-demand read-only chat discovery via official Orca CLI**: When you select **Specific Chat** or expand a Bot's **Per-Chat Rules** section, the plugin calls `orca bot chats --bot <botUuid> --json` on demand (cached for 30s, never querying Orca's private session database) and strips message previews (`lastAsked` / `lastSaid`), keeping only `{ id, title, home, lastActivityAt }`.
 - **Local read-only model catalog discovery (temporary until Host API)**: While Orca does not yet expose an official Host API for model catalog discovery, the plugin reads the following local files strictly **read-only** solely to populate available agents and models in the UI — never modifying them and never transmitting their contents externally:
   - Orca's internal SQLite model cache `agent-model-catalog.db` (opened with `{ readOnly: true }` under `~/Library/Application Support/orca/` on macOS, `%APPDATA%\orca\` on Windows, or `${XDG_CONFIG_HOME:-~/.config}/orca/` on Linux);
   - `~/.claude/settings.json` (reads `modelPicker.options` for Claude models);

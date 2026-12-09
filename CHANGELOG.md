@@ -2,6 +2,19 @@
 
 All notable changes to **Worker Model Console** are documented in this file.
 
+## [1.3.0] - 2026-12-09
+
+### Added
+- **Per-Chat Model & Dispatch Policy Scope (`bots[botKey].chats[chatId]`)**: Configure model overrides (`today` / `date` / `pinned`), chat defaults, chat fallbacks, and chat-level dispatch policies (`--worktree`, `--keep-open`, `--setup`) independently for any Bot chat.
+- **7-Level Symmetric Resolution Precedence**: `explicit turn` → `chat override` → `bot override` → `global override` → `chat default` → `bot default` → `global default`, with 3-tier `chat` → `bot` → `global` inheritance for `fallback` and dispatch policies.
+- **On-Demand Chat Discovery (`bot.chats` RPC via `orca bot chats --bot <botUuid> --json`)**: Lazily fetches active chats with a 30s TTL cache, strips large `lastAsked`/`lastSaid` payloads immediately, silently syncs changed titles, preserves closed/historical chat rules with a clear badge, and keeps dashboard first-load zero-overhead.
+- **MCP & CLI Chat Awareness + Anti-Silent-Fallback Guardrail**:
+  - `resolve_worker_model` and `get_worker_model_status` accept `chat` and automatically read `ORCA_AGENT_SESSION_ID` when omitted (Antigravity & Claude MCP processes inherit it automatically).
+  - When `chat` is omitted, `ORCA_AGENT_SESSION_ID` is absent (e.g. Codex or shared MCP servers), and the target Bot has effective chat rules, `resolve_worker_model` refuses to fall back silently and emits `chatContextMissing: true` with an actionable bilingual warning recommending CLI `$(worker-model flags --bot <key> --with-dispatch)` or explicit `chat`.
+  - `set_worker_model`, `clear_worker_model_override`, and CLI subcommands (`flags`, `dispatch-flags`, `worktree`, `keep-open`, `setup`, `show`, `use`, `default`, `fallback`, `reset`) support `--chat <id>` / `--current-chat` (`chat: "current"`).
+- **Managed Rules v5 (`MANAGED_VERSION = 5`)**: Updated `SOUL.md` blocks (automatically preferring CLI for Codex Bots and MCP for Antigravity/Claude Bots) and `SKILL.md` with 7-level precedence and `chatContextMissing` handling.
+- **Bilingual UI Enhancements**: 3-mode target switcher (`All Bots` / `Specific Bot` / `Specific Chat`) with searchable 25-item-capped chat selector in the picker, per-chat management inside expanded Bot cards, and chat rule counters in the hero card and status bar.
+
 ## [1.2.4] - 2026-12-08
 
 ### Changed

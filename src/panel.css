@@ -458,6 +458,32 @@ button.tag:focus-visible { outline: 2px solid color-mix(in srgb, var(--acc) 60%,
 .sub { padding: 9px; border-radius: 8px; background: var(--main); display: flex; flex-direction: column; gap: 8px; animation: unfold 0.24s var(--ease) both; transform-origin: top; }
 [data-skin='mist'] .sub { background: var(--bg); }
 
+/* ───────── 聊天选择器与按聊天规则子区 ───────── */
+.chat-list { display: flex; flex-direction: column; gap: 4px; max-height: 196px; overflow-y: auto; padding-right: 2px; }
+.chat-opt {
+  display: flex; align-items: center; justify-content: space-between; gap: 6px; width: 100%; min-width: 0; text-align: left;
+  padding: 5px 8px; border-radius: 7px; border: 1px solid var(--bd); background: var(--card); cursor: pointer;
+  font-size: 12px; transition: border-color 0.16s var(--ease), background-color 0.16s var(--ease);
+}
+.chat-opt:hover { border-color: color-mix(in srgb, var(--acc) 55%, var(--bd)); }
+.chat-opt.cur { border-color: var(--acc); background: color-mix(in srgb, var(--acc) 12%, var(--card)); }
+.chat-opt-title { font-weight: 550; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.chat-opt-id { font-family: var(--mono); font-size: 10px; color: var(--faint); flex: none; }
+.chat-subsec {
+  border-top: 1px dashed color-mix(in srgb, var(--bd) 80%, transparent);
+  padding-top: 9px; margin-top: 2px; display: flex; flex-direction: column; gap: 7px;
+}
+.chat-card {
+  padding: 7px 8px; border-radius: 8px; border: 1px solid var(--bd); background: var(--card);
+  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+}
+.chat-card .chat-title { font-size: 12px; font-weight: 600; min-width: 0; }
+.chat-card .chat-edit-box {
+  padding-top: 7px; border-top: 1px dashed color-mix(in srgb, var(--bd) 70%, transparent);
+  display: flex; flex-direction: column; gap: 7px;
+}
+.seg-ctl.xs button { height: 22px; font-size: 11px; padding: 0 3px; }
+
 /* ───────── 设置页卡片与条目 ───────── */
 .set-card, .int-card {
   padding: 11px 12px; border-radius: 11px; border: 1px solid var(--bd); background: var(--card);

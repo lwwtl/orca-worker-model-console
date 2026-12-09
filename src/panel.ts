@@ -34,9 +34,11 @@ import {
   quotaPoolIdForSpec,
   type AccountProviderId,
   type ConfigAction,
+  type ConfiguredChatView,
   type DashboardSnapshot,
   type DiscoveredAgent,
   type DiscoveredBotView,
+  type DiscoveredChat,
   type DiscoveredModel,
   type Locale,
   type LocalePref,
@@ -51,12 +53,19 @@ import {
 } from './protocol.ts'
 
 type DraftSpec = { agent: string; model: string; effort: string; customModel: boolean }
-type DraftKey = 'default' | 'fallback' | 'preset' | 'bot' | 'group'
-type PickerTarget = 'global' | 'bot'
+type DraftKey = 'default' | 'fallback' | 'preset' | 'bot' | 'group' | 'chat' | 'chatFallback'
+type PickerTarget = 'global' | 'bot' | 'chat'
 type SwitchMode = 'today' | 'date' | 'permanent' | 'default'
 type PickerAnchor = { kind: 'pool'; poolId: QuotaPoolId } | { kind: 'group'; groupId: string }
 type PageId = 'dashboard' | 'settings'
 type SettingsTab = 'models' | 'quotas' | 'integration' | 'appearance'
+type BotChatCache = {
+  loading: boolean
+  error: string | null
+  supported: boolean
+  chats: DiscoveredChat[]
+  cachedAt: number | null
+}
 type Picker = {
   anchor: PickerAnchor
   pool: QuotaPoolId | null
@@ -66,6 +75,8 @@ type Picker = {
   target: PickerTarget
   mode: SwitchMode
   botKey: string
+  chatId: string
+  chatQuery: string
   expires: string
   note: string
 }
@@ -73,6 +84,8 @@ type Level = 'ok' | 'warn' | 'bad' | null
 
 const PREFS_KEY = 'panel.prefs'
 const NONE = '__none__'
+const CHAT_LIST_LIMIT = 25
+const BOT_CHATS_TTL_MS = 30_000
 const EMPTY_DRAFT: DraftSpec = { agent: '', model: '', effort: '', customModel: false }
 const SKIN_SWATCH: Record<Skin, string[]> = {
   sage: ['#e8ece7', '#9fb3a1', '#cdb98f', '#c79d94'],
@@ -100,12 +113,25 @@ const ui = {
   botMode: 'today' as SwitchMode,
   botExpires: '',
   botNote: '',
+  botChats: {} as Record<string, BotChatCache>,
+  addingChatForBot: null as string | null,
+  botChatQuery: '',
+  editingChat: null as { botKey: string; chatId: string } | null,
+  chatMode: 'today' as SwitchMode,
+  chatExpires: '',
+  chatNote: '',
+  editingChatFallback: false,
   editingRule: null as null | 'default' | 'fallback',
   addingPreset: false,
-  drafts: { default: EMPTY_DRAFT, fallback: EMPTY_DRAFT, preset: EMPTY_DRAFT, bot: EMPTY_DRAFT, group: EMPTY_DRAFT } as Record<
-    DraftKey,
-    DraftSpec
-  >,
+  drafts: {
+    default: EMPTY_DRAFT,
+    fallback: EMPTY_DRAFT,
+    preset: EMPTY_DRAFT,
+    bot: EMPTY_DRAFT,
+    group: EMPTY_DRAFT,
+    chat: EMPTY_DRAFT,
+    chatFallback: EMPTY_DRAFT
+  } as Record<DraftKey, DraftSpec>,
   seeded: false,
   presetName: '',
   newGroupName: '',
@@ -243,6 +269,7 @@ async function call(run: () => Promise<DashboardSnapshot>, notice: string | null
 }
 
 async function loadState(refresh: boolean): Promise<void> {
+  if (refresh) ui.botChats = {}
   const ok = await call(() => orca.plugin.request(refresh ? 'state.refresh' : 'state.get'), null, refresh ? 'refreshing' : 'busy')
   if (!ok || !ui.snap) return
   if (!refresh && ui.snap.localePref === 'auto') {
@@ -258,6 +285,49 @@ async function loadState(refresh: boolean): Promise<void> {
     setNotice(dict().refreshedNotice(ui.snap.bots.length, ui.snap.agents.length))
     render()
   }
+}
+
+function loadBotChats(botKey: string, force = false): void {
+  if (!botKey) return
+  const existing = ui.botChats[botKey]
+  if (!force && existing) {
+    if (existing.loading) return
+    if (existing.cachedAt && Date.now() - existing.cachedAt < BOT_CHATS_TTL_MS && !existing.error) return
+  }
+  ui.botChats[botKey] = {
+    loading: true,
+    error: null,
+    supported: existing?.supported ?? true,
+    chats: existing?.chats ?? [],
+    cachedAt: existing?.cachedAt ?? null
+  }
+  render()
+  void orca.plugin
+    .request('bot.chats', { botKey, force })
+    .then((res) => {
+      ui.botChats[botKey] = {
+        loading: false,
+        error: res.error,
+        supported: res.supported,
+        chats: res.chats,
+        cachedAt: res.cachedAt
+      }
+      if (ui.picker?.target === 'chat' && ui.picker.botKey === botKey && !ui.picker.chatId && res.chats.length > 0) {
+        const homeChat = res.chats.find((c) => c.home) ?? res.chats[0]
+        ui.picker = { ...ui.picker, chatId: homeChat.id }
+      }
+      render()
+    })
+    .catch((err: unknown) => {
+      ui.botChats[botKey] = {
+        loading: false,
+        error: errorMessage(err),
+        supported: true,
+        chats: existing?.chats ?? [],
+        cachedAt: null
+      }
+      render()
+    })
 }
 
 async function runAction(action: ConfigAction, successMessage: string): Promise<boolean> {
@@ -384,11 +454,19 @@ function visibleBots(snap: DashboardSnapshot): DiscoveredBotView[] {
 }
 
 function activeSpecs(snap: DashboardSnapshot): ModelSpec[] {
-  return [snap.globalEffective, ...snap.bots.filter(botHasOwnSetting).map((b) => b.effective)]
+  return [
+    snap.globalEffective,
+    ...snap.bots.filter(botHasOwnSetting).flatMap((b) => [b.effective, ...b.chats.map((c) => c.effective)])
+  ]
 }
 
 function referencedSpecs(snap: DashboardSnapshot): ModelSpec[] {
-  return [snap.globalEffective, snap.config.default, ...Object.values(snap.config.presets), ...snap.bots.filter(botHasOwnSetting).map((b) => b.effective)]
+  return [
+    snap.globalEffective,
+    snap.config.default,
+    ...Object.values(snap.config.presets),
+    ...snap.bots.filter(botHasOwnSetting).flatMap((b) => [b.effective, ...b.chats.map((c) => c.effective)])
+  ]
 }
 
 function poolModels(snap: DashboardSnapshot, poolId: QuotaPoolId): DiscoveredModel[] {
@@ -455,7 +533,9 @@ function openPicker(
         effort,
         target: 'global',
         mode: 'today',
-        botKey: onlineBots(snap)[0]?.key ?? '',
+        botKey: onlineBots(snap)[0]?.key ?? snap.bots[0]?.key ?? '',
+        chatId: '',
+        chatQuery: '',
         expires: snap.today,
         note: ''
       }
@@ -463,6 +543,13 @@ function openPicker(
   ui.quickGroupName = ''
   ui.morePool = null
   ui.moreQuery = ''
+}
+
+function resolveChatDisplayTitle(snap: DashboardSnapshot, botKey: string, chatId: string): string {
+  const live = ui.botChats[botKey]?.chats.find((c) => c.id === chatId)?.title
+  if (live) return live
+  const saved = snap.bots.find((b) => b.key === botKey)?.chats.find((c) => c.chatId === chatId)?.title
+  return saved || chatId
 }
 
 function applyPicker(snap: DashboardSnapshot, picker: Picker): void {
@@ -479,7 +566,24 @@ function applyPicker(snap: DashboardSnapshot, picker: Picker): void {
 
   let action: ConfigAction
   let targetLabel: string
-  if (picker.target === 'bot') {
+  if (picker.target === 'chat') {
+    const bot = snap.bots.find((b) => b.key === picker.botKey)
+    const chatTitle = resolveChatDisplayTitle(snap, picker.botKey, picker.chatId)
+    targetLabel = `${bot?.name ?? picker.botKey} / ${chatTitle}`
+    action =
+      picker.mode === 'default'
+        ? { type: 'setChatDefault', botKey: picker.botKey, chatId: picker.chatId, title: chatTitle, spec }
+        : {
+            type: 'setChatOverride',
+            botKey: picker.botKey,
+            chatId: picker.chatId,
+            title: chatTitle,
+            spec,
+            mode: picker.mode,
+            ...(expires ? { expires } : {}),
+            ...(note ? { note } : {})
+          }
+  } else if (picker.target === 'bot') {
     const name = snap.bots.find((b) => b.key === picker.botKey)?.name ?? picker.botKey
     targetLabel = name
     action =
@@ -800,11 +904,17 @@ function mainCard(snap: DashboardSnapshot, d: Dict): string {
   const botCustomDispatchCount = snap.bots.filter(
     (b) => b.online && (b.botWorktree !== null || b.botKeepOpen !== null || b.botSetup !== null)
   ).length
+  const chatCustomDispatchCount = snap.bots.reduce(
+    (sum, b) =>
+      sum + b.chats.filter((c) => c.chatWorktree !== null || c.chatKeepOpen !== null || c.chatSetup !== null).length,
+    0
+  )
   const dispatchFoot = `<div class="main-foot">
     <div class="main-foot-row" title="${esc(d.worktreeHeroTip(snap.globalWorktree))}">
       <div class="row">
         <span class="main-foot-lbl">${ICON.branch}${esc(d.worktreeShortLabel)}</span>
         ${botCustomDispatchCount > 0 ? `<button type="button" class="tag line" data-act="jump-bots">${esc(d.worktreeBotCustomCount(botCustomDispatchCount))}</button>` : ''}
+        ${chatCustomDispatchCount > 0 ? `<button type="button" class="tag acc-pill" data-act="jump-bots">${esc(d.chatRulesSummary(chatCustomDispatchCount))}</button>` : ''}
       </div>
       <div class="seg-ctl compact" role="radiogroup" aria-label="${esc(d.worktreeLabel)}">${(['auto', 'new-child', 'new-top-level'] as const)
         .map(
@@ -830,7 +940,7 @@ function mainCard(snap: DashboardSnapshot, d: Dict): string {
   return `<section class="main enter ${snap.globalOverrideActive ? 'override' : ''}" data-key="main" style="--i:0">
     <div class="main-top">
       <div class="grow">
-        <small>${esc(`${d.allBots} · ${scope} · ${d.followingCount(following)}`)}</small>
+        <small>${esc(`${d.allBots} · ${scope} · ${d.followingCount(following)}${snap.chatRuleCount > 0 ? ` · ${d.chatRulesSummary(snap.chatRuleCount)}` : ''}`)}</small>
         <div class="row wrap"><span class="title">${esc(modelTitle(eff, snap.agents))}</span>${eff.effort ? `<span class="tag ${snap.globalOverrideActive ? 'hot' : ''}">${esc(eff.effort)}</span>` : ''}</div>
         <div class="row wrap meta-row">
           <span class="tag line">${esc(sourceName)}</span>
@@ -872,10 +982,127 @@ function overview(snap: DashboardSnapshot, order: QuotaPoolId[], d: Dict): strin
 
 // ───────────────────────── 模型选择浮层（池卡与自定义分组共用） ─────────────────────────
 
+type ChatChoiceItem = {
+  id: string
+  title: string
+  home: boolean
+  configured: boolean
+  closed: boolean
+  lastActivityAt: number | null
+}
+
+function buildChatChoiceList(
+  bot: DiscoveredBotView | undefined,
+  cache: BotChatCache | undefined,
+  query: string
+): { items: ChatChoiceItem[]; totalActive: number; totalMatched: number } {
+  const active = cache?.chats ?? []
+  const configuredMap = new Map((bot?.chats ?? []).map((c) => [c.chatId, c]))
+  const activeIds = new Set(active.map((c) => c.id))
+  const cacheSettled = Boolean(cache && !cache.loading && !cache.error && cache.supported)
+
+  const merged: ChatChoiceItem[] = active.map((c) => ({
+    id: c.id,
+    title: c.title || c.id,
+    home: c.home,
+    configured: configuredMap.has(c.id),
+    closed: false,
+    lastActivityAt: c.lastActivityAt
+  }))
+  for (const cfgChat of bot?.chats ?? []) {
+    if (activeIds.has(cfgChat.chatId)) continue
+    merged.push({
+      id: cfgChat.chatId,
+      title: cfgChat.title || cfgChat.chatId,
+      home: false,
+      configured: true,
+      closed: cacheSettled,
+      lastActivityAt: null
+    })
+  }
+
+  const q = query.trim().toLowerCase()
+  if (q) {
+    const matched = merged.filter((c) => c.title.toLowerCase().includes(q) || c.id.toLowerCase().includes(q))
+    return { items: matched.slice(0, CHAT_LIST_LIMIT), totalActive: active.length, totalMatched: matched.length }
+  }
+
+  const prioritized = [...merged].sort((a, b) => {
+    if (a.home !== b.home) return Number(b.home) - Number(a.home)
+    if (a.configured !== b.configured) return Number(b.configured) - Number(a.configured)
+    if (a.closed !== b.closed) return Number(a.closed) - Number(b.closed)
+    return 0
+  })
+  return {
+    items: prioritized.slice(0, CHAT_LIST_LIMIT),
+    totalActive: active.length,
+    totalMatched: merged.length
+  }
+}
+
+function renderChatSelector(opts: {
+  bot: DiscoveredBotView | undefined
+  botKey: string
+  selectedChatId: string
+  query: string
+  queryInputOn: string
+  pickAct: string
+  refreshAct: string
+  d: Dict
+}): string {
+  const { bot, botKey, selectedChatId, query, queryInputOn, pickAct, refreshAct, d } = opts
+  const cache = ui.botChats[botKey]
+  const searchBar = `<div class="row">
+    <input class="input grow" type="search" data-on="${queryInputOn}" value="${esc(query)}" placeholder="${esc(d.chatSearchPlaceholder)}" autocomplete="off" spellcheck="false" />
+    <button type="button" class="ib sm ${cache?.loading ? 'spinning' : ''}" data-act="${refreshAct}" data-bot="${esc(botKey)}" title="${esc(d.refreshChats)}" aria-label="${esc(d.refreshChats)}"${attrs({ disabled: cache?.loading })}>${ICON.refresh}</button>
+  </div>`
+
+  if (!cache || cache.loading) {
+    if (!cache?.chats.length) {
+      return `<div class="stack tight">${searchBar}<small class="xs">${esc(d.chatLoading)}</small></div>`
+    }
+  }
+  if (cache && !cache.loading && !cache.supported) {
+    return `<div class="stack tight">${searchBar}<small class="xs">${esc(d.chatUnsupported)}</small></div>`
+  }
+  if (cache && !cache.loading && cache.error) {
+    return `<div class="stack tight">${searchBar}<div class="row between wrap"><small class="xs" style="color:var(--bad-fg)">${esc(d.chatLoadFailed(cache.error))}</small>${button(d.retry, refreshAct, { cls: 'outline', data: { bot: botKey } })}</div></div>`
+  }
+
+  const { items, totalActive, totalMatched } = buildChatChoiceList(bot, cache, query)
+  const listHtml =
+    items.length === 0
+      ? `<small class="xs">${esc(query.trim() ? d.chatNoMatch : d.chatEmpty)}</small>`
+      : `<div class="chat-list">${items
+          .map((c) => {
+            const cur = selectedChatId === c.id
+            return `<button type="button" class="chat-opt ${cur ? 'cur' : ''}" data-act="${pickAct}" data-bot="${esc(botKey)}" data-chat="${esc(c.id)}" title="${esc(`${c.title}\n${c.id}`)}">
+              <div class="row grow" style="min-width:0">
+                <span class="chat-opt-title">${esc(c.title)}</span>
+                ${c.home ? `<span class="tag acc-pill">${esc(d.chatHomeBadge)}</span>` : ''}
+                ${c.configured ? `<span class="tag line">${esc(d.chatConfiguredBadge)}</span>` : ''}
+                ${c.closed ? `<span class="tag hot">${esc(d.chatClosedBadge)}</span>` : ''}
+              </div>
+              <span class="chat-opt-id">${esc(c.id.slice(0, 8))}</span>
+            </button>`
+          })
+          .join('')}</div>`
+
+  const hintHtml =
+    totalActive > items.length && !query.trim()
+      ? `<span class="faint">${esc(d.chatListCapHint(items.length, totalActive))}</span>`
+      : query.trim() && totalMatched > items.length
+        ? `<span class="faint">${esc(d.searchMoreHint(items.length, totalMatched))}</span>`
+        : ''
+
+  return `<div class="stack tight">${searchBar}${listHtml}${hintHtml}</div>`
+}
+
 function pickerView(snap: DashboardSnapshot, picker: Picker, d: Dict): string {
   const model = findModel(findAgent(snap.agents, picker.agent), picker.model)
   const efforts = model?.efforts ?? []
   const bots = onlineBots(snap)
+  const pickerBotList = bots.length > 0 ? bots : snap.bots
   const pool = picker.pool ? findPool(snap, picker.pool).pool : null
   const headline = pool ? poolHeadline(pool) : null
   const pinned = picker.pool ? isModelPinned(ui.prefs, picker.pool, picker.model) : false
@@ -899,7 +1126,8 @@ function pickerView(snap: DashboardSnapshot, picker: Picker, d: Dict): string {
   const targetCtl = `<div class="seg-ctl" role="radiogroup" aria-label="${esc(d.targetLabel)}">${(
     [
       { value: 'global', label: d.targetAll, disabled: false },
-      { value: 'bot', label: d.targetBot, disabled: bots.length === 0 }
+      { value: 'bot', label: d.targetBot, disabled: pickerBotList.length === 0 },
+      { value: 'chat', label: d.targetChat, disabled: pickerBotList.length === 0 }
     ] as const
   )
     .map(
@@ -909,20 +1137,37 @@ function pickerView(snap: DashboardSnapshot, picker: Picker, d: Dict): string {
     .join('')}</div>`
 
   const botRow =
-    picker.target === 'bot'
+    picker.target === 'bot' || picker.target === 'chat'
       ? selectField(
           d.botFieldLabel,
           'picker-bot',
           picker.botKey,
-          bots.map((b) => ({ value: b.key, label: b.name }))
+          pickerBotList.map((b) => ({ value: b.key, label: b.name }))
         )
+      : ''
+
+  const chatRow =
+    picker.target === 'chat' && picker.botKey
+      ? `<div class="stack tight"><span class="lbl">${esc(d.chatFieldLabel)}</span>${renderChatSelector({
+          bot: snap.bots.find((b) => b.key === picker.botKey),
+          botKey: picker.botKey,
+          selectedChatId: picker.chatId,
+          query: picker.chatQuery,
+          queryInputOn: 'picker-chat-query',
+          pickAct: 'picker-chat-pick',
+          refreshAct: 'picker-chat-refresh',
+          d
+        })}</div>`
       : ''
 
   const modeOptions: Array<{ value: SwitchMode; label: string }> = [
     { value: 'today', label: d.modeToday },
     { value: 'date', label: d.modeDate },
     { value: 'permanent', label: d.modePinned },
-    { value: 'default', label: picker.target === 'bot' ? d.modeBotDefault : d.modeDefault }
+    {
+      value: 'default',
+      label: picker.target === 'chat' ? d.modeChatDefault : picker.target === 'bot' ? d.modeBotDefault : d.modeDefault
+    }
   ]
   const modeCtl = `<div class="seg-ctl" role="radiogroup" aria-label="${esc(d.modeLabel)}">${modeOptions
     .map(
@@ -930,7 +1175,12 @@ function pickerView(snap: DashboardSnapshot, picker: Picker, d: Dict): string {
         `<button type="button" role="radio" class="${picker.mode === m.value ? 'on' : ''}" data-act="picker-mode" data-value="${m.value}" aria-checked="${picker.mode === m.value}">${esc(m.label)}</button>`
     )
     .join('')}</div>`
-  const modeHint = picker.target === 'bot' ? d.modeHintBot(picker.mode) : d.modeHintGlobal(picker.mode)
+  const modeHint =
+    picker.target === 'chat'
+      ? d.modeHintChat(picker.mode)
+      : picker.target === 'bot'
+        ? d.modeHintBot(picker.mode)
+        : d.modeHintGlobal(picker.mode)
 
   const extraFields =
     picker.mode === 'date'
@@ -954,6 +1204,11 @@ function pickerView(snap: DashboardSnapshot, picker: Picker, d: Dict): string {
     ? `<button type="button" class="ib sm ${pinned ? 'star-on' : ''}" data-act="toggle-pin" data-pool="${picker.pool}" data-model="${esc(picker.model)}" title="${esc(pinned ? d.unpinModel : d.pinModel)}" aria-label="${esc(pinned ? d.unpinModel : d.pinModel)}">${pinned ? ICON.starFilled : ICON.star}</button>`
     : ''
 
+  const applyDisabled =
+    ui.busy ||
+    (picker.target === 'bot' && !picker.botKey) ||
+    (picker.target === 'chat' && (!picker.botKey || !picker.chatId))
+
   return `<div class="picker" data-key="picker-${esc(picker.agent)}-${esc(picker.model)}">
     <div class="row between" style="align-items:flex-start">
       <div class="grow"><div style="font-weight:600">${esc(model?.label ?? picker.model)}</div><div class="mono">${esc(`${picker.agent} · ${picker.model}`)}</div></div>
@@ -966,12 +1221,13 @@ function pickerView(snap: DashboardSnapshot, picker: Picker, d: Dict): string {
     ${speeds}
     <div class="stack tight"><span class="lbl">${esc(d.targetLabel)}</span>${targetCtl}</div>
     ${botRow}
+    ${chatRow}
     <div class="stack tight"><span class="lbl">${esc(d.modeLabel)}</span>${modeCtl}<span class="faint">${esc(modeHint)}</span></div>
     ${extraFields}
     ${groupBar}
     <div class="row between">
       <small class="xs">${esc(headline ? d.poolRemainingHint(headline) : '')}</small>
-      <div class="row">${button(d.cancel, 'picker-close')}${button(d.apply, 'picker-apply', { cls: 'primary', icon: ICON.check, disabled: ui.busy || (picker.target === 'bot' && !picker.botKey) })}</div>
+      <div class="row">${button(d.cancel, 'picker-close')}${button(d.apply, 'picker-apply', { cls: 'primary', icon: ICON.check, disabled: applyDisabled })}</div>
     </div>
   </div>`
 }
@@ -1181,8 +1437,186 @@ function specPicker(key: DraftKey, agents: readonly DiscoveredAgent[], disabled:
   return `<div class="stack">${agentSel}${effortSel ? `<div class="grid2">${modelSel}${effortSel}</div>` : modelSel}${toggle}</div>`
 }
 
+function renderChatRuleCard(
+  bot: DiscoveredBotView,
+  chat: ConfiguredChatView | { chatId: string; isNew: true },
+  snap: DashboardSnapshot,
+  d: Dict
+): string {
+  const isNew = 'isNew' in chat && chat.isNew
+  const chatId = chat.chatId
+  const cache = ui.botChats[bot.key]
+  const liveEntry = cache?.chats.find((c) => c.id === chatId)
+  const cacheSettled = Boolean(cache && !cache.loading && !cache.error && cache.supported)
+  const isHome = liveEntry?.home === true
+  const isClosed = !isNew && cacheSettled && !liveEntry
+  const title = liveEntry?.title || (!isNew ? chat.title : '') || chatId
+  const editingHere = ui.editingChat?.botKey === bot.key && ui.editingChat?.chatId === chatId
+
+  const tags: string[] = []
+  if (isHome) tags.push(`<span class="tag acc-pill">${esc(d.chatHomeBadge)}</span>`)
+  if (isClosed) tags.push(`<span class="tag hot">${esc(d.chatClosedBadge)}</span>`)
+  if (!isNew) {
+    if (chat.chatWorktree) tags.push(`<span class="tag line">${ICON.branch}${esc(d.worktreeOption(chat.chatWorktree, true))}</span>`)
+    if (chat.chatKeepOpen !== null) tags.push(`<span class="tag line">${esc(chat.chatKeepOpen ? d.keepOpenOn : d.keepOpenAuto)}</span>`)
+    if (chat.chatSetup) tags.push(`<span class="tag line">${esc(`${d.setupShort}: ${d.setupOption(chat.chatSetup, true)}`)}</span>`)
+    if (chat.chatFallback) tags.push(`<span class="tag line">FB: ${esc(shortModelLabel(chat.chatFallback))}</span>`)
+  }
+
+  let summaryLine = ''
+  let shadowedLine = ''
+  if (!isNew) {
+    summaryLine = `${specSummary(chat.effective, snap.agents)} · ${d.sourceLabel(chat.source, chat.effective.expires, snap.today)}`
+    if (chat.defaultShadowed && chat.chatDefault) {
+      shadowedLine = `<div class="shadowed">${esc(d.chatShadowedDefaultHint(specSummary(chat.chatDefault, snap.agents)))}</div>`
+    }
+  } else {
+    summaryLine = `${specSummary(bot.effective, snap.agents)} · ${d.sourceLabel(bot.source, bot.effective.expires, snap.today)}`
+  }
+
+  let editBox = ''
+  if (editingHere) {
+    const wtChoice = !isNew && chat.chatWorktree ? chat.chatWorktree : 'inherit'
+    const koChoice = !isNew && chat.chatKeepOpen !== null ? (chat.chatKeepOpen ? 'on' : 'off') : 'inherit'
+    const setupChoice = !isNew && chat.chatSetup ? chat.chatSetup : 'follow'
+    const effWt = isNew ? bot.worktree : chat.worktree
+    const effWtSrc = isNew ? bot.worktreeSource : chat.worktreeSource
+    const effKo = isNew ? bot.keepOpen : chat.keepOpen
+    const effKoSrc = isNew ? bot.keepOpenSource : chat.keepOpenSource
+    const effSt = isNew ? bot.setup : chat.setup
+    const effStSrc = isNew ? bot.setupSource : chat.setupSource
+    const effFb = isNew ? bot.fallback : chat.fallback
+    const effFbSrc = isNew ? bot.fallbackSource : chat.fallbackSource
+    const hasChatFb = !isNew && chat.chatFallback !== null
+
+    const fbBlock = ui.editingChatFallback
+      ? `<div class="stack tight" style="border-top:1px dashed color-mix(in srgb, var(--bd) 70%, transparent);padding-top:6px">
+          <span class="xs" style="color:var(--mut)">${esc(d.chatFallbackLabel)}</span>
+          ${specPicker('chatFallback', snap.agents, ui.busy, d)}
+          <div class="row end">
+            ${button(d.cancel, 'chat-fallback-cancel')}
+            ${button(d.saveFallback, 'chat-fallback-save', {
+              cls: 'primary',
+              icon: ICON.check,
+              data: { bot: bot.key, chat: chatId },
+              disabled: ui.busy || !ui.drafts.chatFallback.agent.trim()
+            })}
+          </div>
+        </div>`
+      : `<div class="row between wrap" style="border-top:1px dashed color-mix(in srgb, var(--bd) 70%, transparent);padding-top:6px">
+          <div class="grow" style="min-width:0">
+            <div class="xs" style="color:var(--mut)">${esc(d.chatFallbackLabel)}</div>
+            <div class="faint">${esc(specSummary(effFb, snap.agents))} · ${esc(d.scopeSourceTag(effFbSrc))}</div>
+          </div>
+          <div class="row">
+            ${button(d.changeBtn, 'chat-fallback-edit', { cls: 'outline', data: { bot: bot.key, chat: chatId }, disabled: ui.busy })}
+            ${hasChatFb ? button(d.clear, 'chat-fallback-clear', { cls: 'danger', data: { bot: bot.key, chat: chatId }, disabled: ui.busy }) : ''}
+          </div>
+        </div>`
+
+    const dispatchBlock = `<div class="stack tight" style="border-top:1px dashed color-mix(in srgb, var(--bd) 70%, transparent);padding-top:6px">
+      <span class="xs" style="color:var(--mut)">${esc(d.chatDispatchTitle)}</span>
+      <div class="seg-ctl xs" role="radiogroup" aria-label="${esc(d.worktreeBotLabel)}">${(
+        [
+          ['inherit', d.chatInheritLabel],
+          ['auto', d.worktreeOption('auto', true)],
+          ['new-child', d.worktreeOption('new-child', true)],
+          ['new-top-level', d.worktreeOption('new-top-level', true)]
+        ] as const
+      )
+        .map(
+          ([v, label]) =>
+            `<button type="button" role="radio" class="${wtChoice === v ? 'on' : ''}" data-act="chat-worktree" data-bot="${esc(bot.key)}" data-chat="${esc(chatId)}" data-value="${v}" aria-checked="${wtChoice === v}"${attrs({ disabled: ui.busy })}>${esc(label)}</button>`
+        )
+        .join('')}</div>
+      <span class="faint">${esc(`${d.worktreeShortLabel}: ${d.worktreeOption(effWt, true)} (${d.scopeSourceTag(effWtSrc)})`)}</span>
+      <div class="seg-ctl xs" role="radiogroup" aria-label="${esc(d.keepOpenShort)}">${(
+        [
+          ['inherit', d.chatInheritLabel],
+          ['off', d.keepOpenAutoCompact],
+          ['on', d.keepOpenOnCompact]
+        ] as const
+      )
+        .map(
+          ([v, label]) =>
+            `<button type="button" role="radio" class="${koChoice === v ? 'on' : ''}" data-act="chat-keep-open" data-bot="${esc(bot.key)}" data-chat="${esc(chatId)}" data-value="${v}" aria-checked="${koChoice === v}"${attrs({ disabled: ui.busy })}>${esc(label)}</button>`
+        )
+        .join('')}</div>
+      <span class="faint">${esc(`${d.keepOpenShort}: ${effKo ? d.keepOpenOn : d.keepOpenAuto} (${d.scopeSourceTag(effKoSrc)})`)}</span>
+      <div class="seg-ctl xs" role="radiogroup" aria-label="${esc(d.setupBotLabel)}">${(
+        [
+          ['follow', d.chatInheritLabel],
+          ['inherit', d.setupOption('inherit', true)],
+          ['run', d.setupOption('run', true)],
+          ['skip', d.setupOption('skip', true)]
+        ] as const
+      )
+        .map(
+          ([v, label]) =>
+            `<button type="button" role="radio" class="${setupChoice === v ? 'on' : ''}" data-act="chat-setup" data-bot="${esc(bot.key)}" data-chat="${esc(chatId)}" data-value="${v}" aria-checked="${setupChoice === v}"${attrs({ disabled: ui.busy })}>${esc(label)}</button>`
+        )
+        .join('')}</div>
+      <span class="faint">${esc(`${d.setupShort}: ${d.setupOption(effSt, true)} (${d.scopeSourceTag(effStSrc)})`)}</span>
+    </div>`
+
+    editBox = `<div class="chat-edit-box">
+      <div class="seg-ctl xs" role="radiogroup" aria-label="${esc(d.modeLabel)}">${(
+        [
+          ['today', d.modeToday],
+          ['date', d.modeDate],
+          ['permanent', d.modePinned],
+          ['default', d.modeChatDefault]
+        ] as const
+      )
+        .map(
+          ([v, label]) =>
+            `<button type="button" role="radio" class="${ui.chatMode === v ? 'on' : ''}" data-act="chat-mode" data-value="${v}" aria-checked="${ui.chatMode === v}">${esc(label)}</button>`
+        )
+        .join('')}</div>
+      <span class="faint">${esc(d.modeHintChat(ui.chatMode))}</span>
+      ${specPicker('chat', snap.agents, ui.busy, d)}
+      ${
+        ui.chatMode === 'date'
+          ? `<div class="grid2">${inputField(d.dateFieldLabel, 'chat-expires', ui.chatExpires || snap.today, { type: 'date', min: snap.today })}${inputField(d.noteFieldLabel, 'chat-note', ui.chatNote, { placeholder: d.notePlaceholder, maxlength: 120 })}</div>`
+          : ui.chatMode === 'today' || ui.chatMode === 'permanent'
+            ? inputField(d.noteFieldLabel, 'chat-note', ui.chatNote, { placeholder: d.notePlaceholder, maxlength: 120 })
+            : ''
+      }
+      <div class="row end">${button(d.cancel, 'chat-cancel')}${button(d.apply, 'chat-apply', { cls: 'primary', icon: ICON.check, data: { bot: bot.key, chat: chatId }, disabled: ui.busy || !ui.drafts.chat.agent.trim() })}</div>
+      ${fbBlock}
+      ${dispatchBlock}
+    </div>`
+  }
+
+  return `<div class="chat-card" data-key="chat-${esc(bot.key)}-${esc(chatId)}">
+    <div class="row between" style="align-items:flex-start">
+      <div class="grow" style="min-width:0">
+        <div class="row wrap" style="min-width:0">
+          <span class="chat-title trunc" title="${esc(`${title}\n${chatId}`)}">${esc(title)}</span>
+          ${tags.join('')}
+        </div>
+        <div class="faint trunc">${esc(summaryLine)}</div>
+        ${shadowedLine}
+      </div>
+      <div class="row" style="flex:none">
+        ${button(editingHere ? d.collapse : d.edit, 'chat-edit', { data: { bot: bot.key, chat: chatId }, disabled: ui.busy })}
+        ${!isNew && chat.chatOverrideActive ? button(d.chatClearOverrideBtn, 'chat-clear-override', { cls: 'warn', data: { bot: bot.key, chat: chatId }, disabled: ui.busy }) : ''}
+        ${!isNew ? button(d.chatClearAllBtn, 'chat-clear', { cls: 'danger', data: { bot: bot.key, chat: chatId }, disabled: ui.busy }) : ''}
+      </div>
+    </div>
+    ${editBox}
+  </div>`
+}
+
 function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict): string {
   const custom = botHasOwnSetting(bot)
+  const hasBotLevelCustom =
+    bot.botOverrideActive ||
+    bot.botDefault !== null ||
+    bot.botFallback !== null ||
+    bot.botWorktree !== null ||
+    bot.botKeepOpen !== null ||
+    bot.botSetup !== null
   const hasModelCustom = bot.botOverrideActive || bot.botDefault !== null
   const shadowed = botDefaultShadowed(bot)
   const specLine = `${specSummary(bot.effective, snap.agents)} · ${d.sourceLabel(bot.source, bot.effective.expires, snap.today)}`
@@ -1204,6 +1638,8 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
   const botSetupTag = bot.botSetup
     ? `<span class="tag line" title="${esc(d.setupBotStatus(bot.setup, bot.setupSource))}">${esc(`${d.setupShort}: ${d.setupOption(bot.botSetup, true)}`)}</span>`
     : ''
+  const botChatTag =
+    bot.chatRuleCount > 0 ? `<span class="tag acc-pill">${esc(d.botChatRulesBadge(bot.chatRuleCount))}</span>` : ''
 
   const wtChoice = bot.botWorktree ?? 'inherit'
   const koChoice = bot.botKeepOpen === null ? 'inherit' : bot.botKeepOpen ? 'on' : 'off'
@@ -1261,6 +1697,45 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
     </div>
   </div>`
 
+  const addingChatOpen = ui.addingChatForBot === bot.key
+  const chatCache = ui.botChats[bot.key]
+  const pendingDraftChatId =
+    ui.editingChat?.botKey === bot.key && !bot.chats.some((c) => c.chatId === ui.editingChat?.chatId)
+      ? ui.editingChat.chatId
+      : null
+  const chatCards = [
+    ...bot.chats.map((c) => renderChatRuleCard(bot, c, snap, d)),
+    ...(pendingDraftChatId ? [renderChatRuleCard(bot, { chatId: pendingDraftChatId, isNew: true }, snap, d)] : [])
+  ].join('')
+
+  const chatSubsec = `<div class="chat-subsec">
+    <div class="row between wrap">
+      <div class="row">
+        <span class="xs" style="font-weight:600;color:var(--fg)">${esc(d.chatSectionTitle)}</span>
+        <span class="tag line">${bot.chatRuleCount}</span>
+      </div>
+      <div class="row">
+        <button type="button" class="ib sm ${chatCache?.loading ? 'spinning' : ''}" data-act="bot-chats-refresh" data-bot="${esc(bot.key)}" title="${esc(d.refreshChats)}" aria-label="${esc(d.refreshChats)}"${attrs({ disabled: chatCache?.loading })}>${ICON.refresh}</button>
+        ${button(addingChatOpen ? d.collapse : d.addChatRuleBtn, 'bot-chat-add-toggle', { cls: 'outline', data: { bot: bot.key } })}
+      </div>
+    </div>
+    ${
+      addingChatOpen
+        ? renderChatSelector({
+            bot,
+            botKey: bot.key,
+            selectedChatId: ui.editingChat?.botKey === bot.key ? ui.editingChat.chatId : '',
+            query: ui.botChatQuery,
+            queryInputOn: 'bot-chat-query',
+            pickAct: 'bot-chat-add-pick',
+            refreshAct: 'bot-chats-refresh',
+            d
+          })
+        : ''
+    }
+    ${chatCards || `<small class="xs">${esc(d.chatNoRulesYet)}</small>`}
+  </div>`
+
   const editor =
     ui.editingBot === bot.key
       ? `<div class="sub">
@@ -1288,6 +1763,7 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
           }
           <div class="row end">${button(d.cancel, 'bot-cancel')}${button(d.apply, 'bot-apply', { cls: 'primary', icon: ICON.check, data: { bot: bot.key }, disabled: ui.busy || !ui.drafts.bot.agent.trim() })}</div>
           ${botDispatchCtl}
+          ${chatSubsec}
         </div>`
       : ''
 
@@ -1298,6 +1774,7 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
           <span class="name">${esc(bot.name)}</span>
           ${bot.paused ? `<span class="tag line">${esc(d.statusPaused)}</span>` : !bot.online ? `<span class="tag line">${esc(d.statusOffline)}</span>` : ''}
           ${soulTag}
+          ${botChatTag}
           ${botWtTag}
           ${botKoTag}
           ${botSetupTag}
@@ -1307,7 +1784,7 @@ function renderBotRow(bot: DiscoveredBotView, snap: DashboardSnapshot, d: Dict):
       </div>
       <div class="row">
         ${button(ui.editingBot === bot.key ? d.collapse : custom ? d.edit : d.configureModel, 'bot-edit', { data: { bot: bot.key }, disabled: ui.busy })}
-        ${custom ? button(d.clear, 'bot-clear', { cls: 'danger', data: { bot: bot.key }, disabled: ui.busy }) : ''}
+        ${hasBotLevelCustom ? button(d.clear, 'bot-clear', { cls: 'danger', data: { bot: bot.key }, disabled: ui.busy }) : ''}
       </div>
     </div>
     ${editor}
@@ -1831,6 +2308,7 @@ function view(): string {
   }
 
   const anyBotOverride = snap.bots.some((b) => b.botOverrideActive)
+  const anyChatOverride = snap.activeChatOverrideCount > 0
   const spinning = ui.refreshing || snap.quota.refreshing
   const order = visiblePoolIds()
   const attention = hasIntegrationAttention(snap)
@@ -1838,7 +2316,7 @@ function view(): string {
     <h1>${esc(d.appTitle)}</h1>
     <div class="row">
       ${snap.quota.refreshing ? `<span class="pulse-dot" title="${esc(d.refreshingQuota)}" aria-label="${esc(d.refreshingQuota)}"></span>` : ''}
-      ${snap.globalOverrideActive || anyBotOverride ? button(d.clearAllOverrides, 'reset-all', { cls: 'warn', disabled: ui.busy }) : ''}
+      ${snap.globalOverrideActive || anyBotOverride || anyChatOverride ? button(d.clearAllOverrides, 'reset-all', { cls: 'warn', disabled: ui.busy }) : ''}
       <button type="button" class="ib ${spinning ? 'spinning' : ''}" data-act="refresh" title="${esc(d.refreshTooltip)}" aria-label="${esc(d.refreshTooltip)}"${attrs({ disabled: ui.busy || ui.refreshing })}>${ICON.refresh}</button>
       <button type="button" class="ib" data-act="open-settings" title="${esc(d.openSettings)}" aria-label="${esc(d.openSettings)}">${ICON.settings}${attention ? '<i class="bdot" aria-hidden="true"></i>' : ''}</button>
     </div>
@@ -1922,7 +2400,15 @@ function poolOf(el: HTMLElement): QuotaPoolId {
 
 function draftOf(el: HTMLElement): DraftKey {
   const key = el.dataset.draft
-  if (key !== 'default' && key !== 'fallback' && key !== 'preset' && key !== 'bot' && key !== 'group') {
+  if (
+    key !== 'default' &&
+    key !== 'fallback' &&
+    key !== 'preset' &&
+    key !== 'bot' &&
+    key !== 'group' &&
+    key !== 'chat' &&
+    key !== 'chatFallback'
+  ) {
     throw new Error(`Unknown draft: ${key}`)
   }
   return key
@@ -2041,7 +2527,23 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
     ui.quickGroupName = ''
   },
   'picker-effort': (el) => ui.picker && (ui.picker = { ...ui.picker, effort: el.dataset.value ?? '' }),
-  'picker-target': (el) => ui.picker && (ui.picker = { ...ui.picker, target: el.dataset.value as PickerTarget }),
+  'picker-target': (el) => {
+    if (!ui.picker) return
+    const nextTarget = el.dataset.value as PickerTarget
+    ui.picker = { ...ui.picker, target: nextTarget }
+    if (nextTarget === 'chat' && ui.picker.botKey) {
+      loadBotChats(ui.picker.botKey, false)
+    }
+  },
+  'picker-chat-pick': (el) => {
+    if (!ui.picker) return
+    const chatId = el.dataset.chat ?? ''
+    if (chatId) ui.picker = { ...ui.picker, chatId }
+  },
+  'picker-chat-refresh': (el) => {
+    const botKey = el.dataset.bot ?? ui.picker?.botKey ?? ''
+    if (botKey) loadBotChats(botKey, true)
+  },
   'picker-mode': (el) => ui.picker && (ui.picker = { ...ui.picker, mode: el.dataset.value as SwitchMode }),
   'picker-apply': (_el, snap) => snap && ui.picker && applyPicker(snap, ui.picker),
   'picker-quick-group': () => {
@@ -2187,9 +2689,16 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
     if (!snap || !bot) return
     if (ui.editingBot === bot.key) {
       ui.editingBot = null
+      ui.addingChatForBot = null
+      ui.editingChat = null
+      ui.editingChatFallback = false
       return
     }
     ui.editingBot = bot.key
+    ui.addingChatForBot = null
+    ui.botChatQuery = ''
+    ui.editingChat = null
+    ui.editingChatFallback = false
     if (bot.botOverrideActive && bot.botOverride) {
       ui.botMode = bot.botOverride.expires === snap.today ? 'today' : bot.botOverride.expires ? 'date' : 'permanent'
       ui.botExpires = bot.botOverride.expires ?? snap.today
@@ -2206,6 +2715,216 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
       ui.botNote = ''
       ui.drafts.bot = draftFromSpec(bot.effective, snap.agents)
     }
+    if (bot.chatRuleCount > 0) loadBotChats(bot.key, false)
+  },
+  'bot-chats-refresh': (el) => {
+    const botKey = el.dataset.bot ?? ''
+    if (botKey) loadBotChats(botKey, true)
+  },
+  'bot-chat-add-toggle': (el) => {
+    const botKey = el.dataset.bot ?? ''
+    if (!botKey) return
+    if (ui.addingChatForBot === botKey) {
+      ui.addingChatForBot = null
+      ui.botChatQuery = ''
+      return
+    }
+    ui.addingChatForBot = botKey
+    ui.botChatQuery = ''
+    loadBotChats(botKey, false)
+  },
+  'bot-chat-add-pick': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    const bot = snap?.bots.find((b) => b.key === botKey)
+    if (!snap || !bot || !chatId) return
+    ui.addingChatForBot = null
+    ui.botChatQuery = ''
+    const existing = bot.chats.find((c) => c.chatId === chatId)
+    ui.editingChat = { botKey, chatId }
+    ui.editingChatFallback = false
+    if (existing?.chatOverrideActive && existing.chatOverride) {
+      ui.chatMode = existing.chatOverride.expires === snap.today ? 'today' : existing.chatOverride.expires ? 'date' : 'permanent'
+      ui.chatExpires = existing.chatOverride.expires ?? snap.today
+      ui.chatNote = existing.chatOverride.note ?? ''
+      ui.drafts.chat = draftFromSpec(existing.chatOverride, snap.agents)
+    } else if (existing?.chatDefault) {
+      ui.chatMode = 'default'
+      ui.chatExpires = snap.today
+      ui.chatNote = ''
+      ui.drafts.chat = draftFromSpec(existing.chatDefault, snap.agents)
+    } else {
+      ui.chatMode = 'today'
+      ui.chatExpires = snap.today
+      ui.chatNote = ''
+      ui.drafts.chat = draftFromSpec(existing?.effective ?? bot.effective, snap.agents)
+    }
+  },
+  'chat-edit': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    const bot = snap?.bots.find((b) => b.key === botKey)
+    if (!snap || !bot || !chatId) return
+    if (ui.editingChat?.botKey === botKey && ui.editingChat?.chatId === chatId) {
+      ui.editingChat = null
+      ui.editingChatFallback = false
+      return
+    }
+    const existing = bot.chats.find((c) => c.chatId === chatId)
+    ui.editingChat = { botKey, chatId }
+    ui.editingChatFallback = false
+    if (existing?.chatOverrideActive && existing.chatOverride) {
+      ui.chatMode = existing.chatOverride.expires === snap.today ? 'today' : existing.chatOverride.expires ? 'date' : 'permanent'
+      ui.chatExpires = existing.chatOverride.expires ?? snap.today
+      ui.chatNote = existing.chatOverride.note ?? ''
+      ui.drafts.chat = draftFromSpec(existing.chatOverride, snap.agents)
+    } else if (existing?.chatDefault) {
+      ui.chatMode = 'default'
+      ui.chatExpires = snap.today
+      ui.chatNote = ''
+      ui.drafts.chat = draftFromSpec(existing.chatDefault, snap.agents)
+    } else {
+      ui.chatMode = 'today'
+      ui.chatExpires = snap.today
+      ui.chatNote = ''
+      ui.drafts.chat = draftFromSpec(existing?.effective ?? bot.effective, snap.agents)
+    }
+  },
+  'chat-cancel': () => {
+    ui.editingChat = null
+    ui.editingChatFallback = false
+  },
+  'chat-mode': (el) => (ui.chatMode = el.dataset.value as SwitchMode),
+  'chat-apply': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    const bot = snap?.bots.find((b) => b.key === botKey)
+    if (!snap || !bot || !chatId) return
+    const d = dict()
+    if (ui.chatMode === 'date' && !/^\d{4}-\d{2}-\d{2}$/.test(ui.chatExpires.trim())) {
+      ui.error = d.invalidDateError
+      render()
+      return
+    }
+    const spec = draftToSpec(ui.drafts.chat)
+    const mode = ui.chatMode
+    const expires = mode === 'date' ? ui.chatExpires.trim() : undefined
+    const note = ui.chatNote.trim() || undefined
+    const title = resolveChatDisplayTitle(snap, botKey, chatId)
+    const action: ConfigAction =
+      mode === 'default'
+        ? { type: 'setChatDefault', botKey, chatId, title, spec }
+        : {
+            type: 'setChatOverride',
+            botKey,
+            chatId,
+            title,
+            spec,
+            mode,
+            ...(expires ? { expires } : {}),
+            ...(note ? { note } : {})
+          }
+    void runAction(action, d.chatUpdatedNotice(title)).then((ok) => {
+      if (!ok) return
+      ui.editingChat = null
+      ui.editingChatFallback = false
+      render()
+    })
+  },
+  'chat-clear-override': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    if (!snap || !botKey || !chatId) return
+    const title = resolveChatDisplayTitle(snap, botKey, chatId)
+    void runAction({ type: 'clearChatOverride', botKey, chatId }, dict().chatClearedOverrideNotice(title))
+  },
+  'chat-clear': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    if (!snap || !botKey || !chatId) return
+    const title = resolveChatDisplayTitle(snap, botKey, chatId)
+    void runAction({ type: 'clearChatConfig', botKey, chatId }, dict().chatClearedAllNotice(title)).then((ok) => {
+      if (!ok) return
+      if (ui.editingChat?.botKey === botKey && ui.editingChat?.chatId === chatId) {
+        ui.editingChat = null
+        ui.editingChatFallback = false
+      }
+      render()
+    })
+  },
+  'chat-fallback-edit': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    const bot = snap?.bots.find((b) => b.key === botKey)
+    if (!snap || !bot || !chatId) return
+    const existing = bot.chats.find((c) => c.chatId === chatId)
+    ui.drafts.chatFallback = draftFromSpec(existing?.chatFallback ?? existing?.fallback ?? bot.fallback, snap.agents)
+    ui.editingChatFallback = true
+  },
+  'chat-fallback-cancel': () => {
+    ui.editingChatFallback = false
+  },
+  'chat-fallback-save': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    if (!snap || !botKey || !chatId) return
+    const title = resolveChatDisplayTitle(snap, botKey, chatId)
+    void runAction(
+      { type: 'setChatFallback', botKey, chatId, title, spec: draftToSpec(ui.drafts.chatFallback) },
+      dict().chatSavedFallbackNotice(title)
+    ).then((ok) => {
+      if (!ok) return
+      ui.editingChatFallback = false
+      render()
+    })
+  },
+  'chat-fallback-clear': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    if (!snap || !botKey || !chatId) return
+    const title = resolveChatDisplayTitle(snap, botKey, chatId)
+    void runAction({ type: 'setChatFallback', botKey, chatId, spec: null }, dict().chatClearedFallbackNotice(title))
+  },
+  'chat-worktree': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    if (!snap || !botKey || !chatId) return
+    const val = el.dataset.value
+    const next: WorktreePolicy | null =
+      val === 'inherit' ? null : val === 'auto' || val === 'new-child' || val === 'new-top-level' ? val : null
+    if (val !== 'inherit' && next === null) return
+    const title = resolveChatDisplayTitle(snap, botKey, chatId)
+    void runAction(
+      { type: 'setChatWorktree', botKey, chatId, ...(next ? { title } : {}), worktree: next },
+      dict().chatSavedWorktreeNotice(title, next)
+    )
+  },
+  'chat-keep-open': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    if (!snap || !botKey || !chatId) return
+    const val = el.dataset.value
+    const next: boolean | null = val === 'inherit' ? null : val === 'on' ? true : val === 'off' ? false : null
+    if (val !== 'inherit' && next === null) return
+    const title = resolveChatDisplayTitle(snap, botKey, chatId)
+    void runAction(
+      { type: 'setChatKeepOpen', botKey, chatId, ...(next !== null ? { title } : {}), keepOpen: next },
+      dict().chatSavedKeepOpenNotice(title, next)
+    )
+  },
+  'chat-setup': (el, snap) => {
+    const botKey = el.dataset.bot ?? ''
+    const chatId = el.dataset.chat ?? ''
+    if (!snap || !botKey || !chatId) return
+    const val = el.dataset.value
+    const next: SetupPolicy | null =
+      val === 'follow' ? null : val === 'inherit' || val === 'run' || val === 'skip' ? val : null
+    if (val !== 'follow' && next === null) return
+    const title = resolveChatDisplayTitle(snap, botKey, chatId)
+    void runAction(
+      { type: 'setChatSetup', botKey, chatId, ...(next ? { title } : {}), setup: next },
+      dict().chatSavedSetupNotice(title, next)
+    )
   },
   'bot-cancel': () => (ui.editingBot = null),
   'bot-mode': (el) => (ui.botMode = el.dataset.value as SwitchMode),
@@ -2394,7 +3113,12 @@ const clicks: Record<string, (el: HTMLElement, snap: DashboardSnapshot | null) =
 }
 
 const changes: Record<string, (el: HTMLInputElement | HTMLSelectElement, snap: DashboardSnapshot | null) => void> = {
-  'picker-bot': (el) => ui.picker && (ui.picker = { ...ui.picker, botKey: el.value }),
+  'picker-bot': (el) => {
+    if (!ui.picker) return
+    ui.picker = { ...ui.picker, botKey: el.value, chatId: '', chatQuery: '' }
+    if (ui.picker.target === 'chat' && el.value) loadBotChats(el.value, false)
+  },
+  'picker-chat-query': (el) => ui.picker && (ui.picker = { ...ui.picker, chatQuery: el.value }),
   'picker-expires': (el) => ui.picker && (ui.picker = { ...ui.picker, expires: el.value }),
   'picker-note': (el) => ui.picker && (ui.picker = { ...ui.picker, note: el.value }),
   'quick-group-name': (el) => (ui.quickGroupName = el.value),
@@ -2402,6 +3126,9 @@ const changes: Record<string, (el: HTMLInputElement | HTMLSelectElement, snap: D
   'rename-group-draft': (el) => (ui.renameGroupDraft = el.value),
   'bot-expires': (el) => (ui.botExpires = el.value),
   'bot-note': (el) => (ui.botNote = el.value),
+  'bot-chat-query': (el) => (ui.botChatQuery = el.value),
+  'chat-expires': (el) => (ui.chatExpires = el.value),
+  'chat-note': (el) => (ui.chatNote = el.value),
   'more-query': (el) => (ui.moreQuery = el.value),
   'show-offline': (el) => updatePrefs({ showOffline: (el as HTMLInputElement).checked }),
   'pool-visible': (el) => setPoolVisible(poolOf(el), (el as HTMLInputElement).checked),

@@ -2,10 +2,10 @@ import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { zstdDecompressSync } from 'node:zlib'
-import { execCliFile, resolveOrcaBin } from './cli-exec.ts'
-import { getOrcaHome, getUserHome } from './config.ts'
+import { execCliFile, extractStderrSummary, resolveOrcaBin } from './cli-exec.ts'
+import { getOrcaHome, getUserHome, isSafeConfigKey } from './config.ts'
 import { inspectBotSoulContent } from './integration.ts'
-import type { BotSoulStatus, DiscoveredAgent, DiscoveredModel, EffortOption } from './protocol.ts'
+import type { BotSoulStatus, DiscoveredAgent, DiscoveredChat, DiscoveredModel, EffortOption } from './protocol.ts'
 
 export type RawDiscoveredBot = {
   key: string
@@ -149,6 +149,68 @@ export async function discoverBots(): Promise<{ bots: RawDiscoveredBot[]; warnin
   // Sort: online first, then by key
   bots.sort((a, b) => Number(b.online) - Number(a.online) || a.key.localeCompare(b.key))
   return { bots, warnings }
+}
+
+/** 裁剪 `orca bot chats --json` 返回载荷，立即丢弃 `lastAsked` / `lastSaid` 等长文本，仅保留轻量元数据。 */
+export function parseBotChatsPayload(rawChats: unknown): DiscoveredChat[] {
+  if (!Array.isArray(rawChats)) return []
+  const chats: DiscoveredChat[] = []
+  const seen = new Set<string>()
+  for (const item of rawChats) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    if (rec.closed === true) continue
+    const rawId = typeof rec.id === 'string' ? rec.id.trim() : ''
+    if (!isSafeConfigKey(rawId) || /\s/.test(rawId) || seen.has(rawId)) continue
+    seen.add(rawId)
+    const rawTitle = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim().slice(0, 160) : rawId
+    chats.push({
+      id: rawId,
+      title: rawTitle,
+      home: rec.home === true,
+      lastActivityAt: typeof rec.lastActivityAt === 'number' && Number.isFinite(rec.lastActivityAt) ? rec.lastActivityAt : null
+    })
+  }
+  return chats
+}
+
+/** 按需拉取指定 Bot 的活跃聊天列表；严禁传 botKey 或重名 name，必须传 botUuid。 */
+export async function discoverBotChats(
+  botUuid: string
+): Promise<{ chats: DiscoveredChat[]; supported: boolean; error: string | null }> {
+  const cleanUuid = typeof botUuid === 'string' ? botUuid.trim() : ''
+  if (!cleanUuid) {
+    return { chats: [], supported: false, error: 'missing_bot_uuid' }
+  }
+  if (process.env.ORCA_WORKER_MODEL_OFFLINE === '1' && !process.env.ORCA_CLI_COMMAND?.trim()) {
+    return { chats: [], supported: false, error: 'offline' }
+  }
+  try {
+    const { stdout } = await execCliFile(resolveOrcaBin(), ['bot', 'chats', '--bot', cleanUuid, '--json'], {
+      timeout: 10_000,
+      maxBuffer: 8 * 1024 * 1024
+    })
+    const parsed = JSON.parse(stdout) as Record<string, unknown>
+    if (!parsed || parsed.ok !== true || typeof parsed.result !== 'object' || parsed.result === null) {
+      const errObj = parsed && typeof parsed.error === 'object' && parsed.error !== null ? (parsed.error as Record<string, unknown>) : null
+      const msg =
+        (errObj && typeof errObj.message === 'string' && errObj.message.trim()) ||
+        (typeof parsed?.error === 'string' && parsed.error.trim()) ||
+        'orca bot chats 返回异常结果'
+      return { chats: [], supported: true, error: msg }
+    }
+    const result = parsed.result as Record<string, unknown>
+    return {
+      chats: parseBotChatsPayload(result.chats),
+      supported: true,
+      error: null
+    }
+  } catch (err) {
+    const rec = err as { stderr?: unknown; message?: unknown }
+    const stderrSummary = typeof rec?.stderr === 'string' ? extractStderrSummary(rec.stderr) : ''
+    const message = stderrSummary || (err instanceof Error ? err.message : String(err))
+    return { chats: [], supported: true, error: message || 'orca bot chats 执行失败' }
+  }
 }
 
 function normalizeEfforts(raw: unknown): EffortOption[] {

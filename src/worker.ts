@@ -9,16 +9,23 @@ import {
   formatWorktreeFlag,
   getConfigPath,
   isOverrideActive,
+  isSafeConfigKey,
   loadConfig,
+  resolveEffective,
   resolveEffectiveForBot,
+  resolveFallback,
+  resolveFallbackForBot,
+  resolveKeepOpen,
   resolveKeepOpenForBot,
+  resolveSetup,
   resolveSetupForBot,
+  resolveWorktree,
   resolveWorktreeForBot,
   saveConfig,
   shortModelLabel,
   todayIso
 } from './config.ts'
-import { discoverAgentsAndModels, discoverBots, openPluginPanel, type RawDiscoveredBot } from './discovery.ts'
+import { discoverAgentsAndModels, discoverBotChats, discoverBots, openPluginPanel, type RawDiscoveredBot } from './discovery.ts'
 import {
   buildBotSoulBlock,
   getPluginVersion,
@@ -33,12 +40,15 @@ import {
   wireBotSoulFile
 } from './integration.ts'
 import {
+  chatDefaultShadowed,
   DEFAULT_QUOTA_INTERVAL_MINUTES,
   findQuotaPool,
   formatMoney,
   poolHeadline,
   poolRemainingPercent,
   QUOTA_INTERVAL_OPTIONS,
+  type BotChatsResult,
+  type ConfiguredChatView,
   type DashboardSnapshot,
   type DiscoveredAgent,
   type DiscoveredBotView,
@@ -69,10 +79,13 @@ const LOCALE_PREF_KEY = 'panel.localePref'
 const DETECTED_LOCALE_KEY = 'panel.detectedLocale'
 const LAST_SEEN_VERSION_KEY = 'plugin.lastSeenVersion'
 const NEW_MODEL_WINDOW_MS = 7 * 86_400_000
+const BOT_CHATS_TTL_MS = 30_000
 
 type DiscoveryResult = { bots: RawDiscoveredBot[]; agents: DiscoveredAgent[]; warnings: string[] }
 
 let discovery: Promise<DiscoveryResult> | null = null
+const botChatsCache = new Map<string, { result: BotChatsResult; fetchedAt: number }>()
+const botChatsInFlight = new Map<string, Promise<BotChatsResult>>()
 let watcher: FSWatcher | null = null
 let watchTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -168,10 +181,58 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
 
   const botViews: DiscoveredBotView[] = rawBots.map((bot) => {
     const resolved = resolveEffectiveForBot(config, bot.key, today)
+    const resolvedFb = resolveFallbackForBot(config, bot.key)
     const resolvedWt = resolveWorktreeForBot(config, bot.key)
     const resolvedKo = resolveKeepOpenForBot(config, bot.key)
     const resolvedSetup = resolveSetupForBot(config, bot.key)
     const botCfg = config.bots[bot.key]
+
+    const chats: ConfiguredChatView[] = Object.entries(botCfg?.chats ?? {})
+      .map(([chatId, chatCfg]) => {
+        const chatEff = resolveEffective(config, { botKey: bot.key, chatId, today })
+        const chatFb = resolveFallback(config, bot.key, chatId)
+        const chatWt = resolveWorktree(config, bot.key, chatId)
+        const chatKo = resolveKeepOpen(config, bot.key, chatId)
+        const chatSt = resolveSetup(config, bot.key, chatId)
+        const chatOverrideActive = isOverrideActive(chatCfg.override, today)
+        const chatDefault = chatCfg.default ?? null
+        return {
+          chatId,
+          title: chatCfg.title ?? null,
+          updatedAt: chatCfg.updatedAt ?? null,
+          effective: chatEff.spec,
+          source: chatEff.source,
+          flags: formatFlags(chatEff.spec),
+          chatDefault,
+          chatOverride: chatCfg.override ?? null,
+          chatOverrideActive,
+          chatFallback: chatCfg.fallback ?? null,
+          fallback: chatFb.spec,
+          fallbackSource: chatFb.source,
+          worktree: chatWt.policy,
+          worktreeSource: chatWt.source,
+          chatWorktree: chatCfg.worktree ?? null,
+          keepOpen: chatKo.value,
+          keepOpenSource: chatKo.source,
+          chatKeepOpen: typeof chatCfg.keepOpen === 'boolean' ? chatCfg.keepOpen : null,
+          setup: chatSt.policy,
+          setupSource: chatSt.source,
+          chatSetup: chatCfg.setup ?? null,
+          defaultShadowed: chatDefaultShadowed({
+            chatDefault,
+            chatOverrideActive,
+            source: chatEff.source
+          })
+        }
+      })
+      .sort((a, b) => {
+        if (a.chatOverrideActive !== b.chatOverrideActive) return Number(b.chatOverrideActive) - Number(a.chatOverrideActive)
+        const ta = a.updatedAt ? Date.parse(a.updatedAt) : 0
+        const tb = b.updatedAt ? Date.parse(b.updatedAt) : 0
+        if (ta !== tb) return tb - ta
+        return (a.title || a.chatId).localeCompare(b.title || b.chatId)
+      })
+
     return {
       ...bot,
       effective: resolved.spec,
@@ -180,6 +241,9 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
       botDefault: botCfg?.default ?? null,
       botOverride: botCfg?.override ?? null,
       botOverrideActive: isOverrideActive(botCfg?.override, today),
+      botFallback: botCfg?.fallback ?? null,
+      fallback: resolvedFb.spec,
+      fallbackSource: resolvedFb.source,
       worktree: resolvedWt.policy,
       worktreeSource: resolvedWt.source,
       botWorktree: botCfg?.worktree ?? null,
@@ -188,9 +252,21 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
       botKeepOpen: typeof botCfg?.keepOpen === 'boolean' ? botCfg.keepOpen : null,
       setup: resolvedSetup.policy,
       setupSource: resolvedSetup.source,
-      botSetup: botCfg?.setup ?? null
+      botSetup: botCfg?.setup ?? null,
+      chats,
+      chatRuleCount: chats.length
     }
   })
+
+  let chatRuleCount = 0
+  let activeChatOverrideCount = 0
+  for (const botCfg of Object.values(config.bots)) {
+    if (!botCfg.chats) continue
+    for (const chatCfg of Object.values(botCfg.chats)) {
+      chatRuleCount += 1
+      if (isOverrideActive(chatCfg.override, today)) activeChatOverrideCount += 1
+    }
+  }
 
   return {
     pluginVersion,
@@ -216,6 +292,8 @@ async function buildSnapshot(orca: OrcaWorkerApi, forceDiscovery: boolean): Prom
     accounts: accountsState,
     fallbackFlags: formatFlags(config.fallback),
     bots: botViews,
+    chatRuleCount,
+    activeChatOverrideCount,
     agents,
     integration: inspectIntegrationStatus(locale),
     discoveryWarnings: warnings,
@@ -387,6 +465,8 @@ function shortDateMd(iso: string): string {
 async function syncStatusBar(orca: OrcaWorkerApi, snap: DashboardSnapshot): Promise<void> {
   const zh = snap.locale === 'zh'
   const activeBotOverrides = snap.bots.filter((b) => b.botOverrideActive).length
+  const activeChatOverrides = snap.activeChatOverrideCount
+  const totalChatRules = snap.chatRuleCount
   const modelShort = shortModelLabel(snap.globalEffective)
 
   const pool = findQuotaPool(snap.quota, snap.globalEffective)
@@ -411,14 +491,43 @@ async function syncStatusBar(orca: OrcaWorkerApi, snap: DashboardSnapshot): Prom
     if (snap.globalEffective.note) {
       lines.push(zh ? `备注: ${snap.globalEffective.note}` : `Note: ${snap.globalEffective.note}`)
     }
+  } else if (activeBotOverrides > 0 && activeChatOverrides > 0) {
+    text = zh
+      ? `Worker: ${modelShort}${quotaSuffix} (+${activeBotOverrides} Bot · ${activeChatOverrides} 聊天)`
+      : `Worker: ${modelShort}${quotaSuffix} (+${activeBotOverrides} bot · ${activeChatOverrides} chat)`
+    tone = 'accent'
   } else if (activeBotOverrides > 0) {
     text = zh
       ? `Worker: ${modelShort}${quotaSuffix} (+${activeBotOverrides} Bot 独立)`
       : `Worker: ${modelShort}${quotaSuffix} (+${activeBotOverrides} bot)`
     tone = 'accent'
+  } else if (activeChatOverrides > 0) {
+    text = zh
+      ? `Worker: ${modelShort}${quotaSuffix} (+${activeChatOverrides} 聊天独立)`
+      : `Worker: ${modelShort}${quotaSuffix} (+${activeChatOverrides} chat)`
+    tone = 'accent'
+  } else if (totalChatRules > 0) {
+    text = zh
+      ? `Worker: ${modelShort}${quotaSuffix} (+${totalChatRules} 聊天)`
+      : `Worker: ${modelShort}${quotaSuffix} (+${totalChatRules} chat)`
+    tone = 'accent'
   }
   if (activeBotOverrides > 0) {
     lines.push(zh ? `单 Bot 覆盖中: ${activeBotOverrides} 个` : `Bot overrides active: ${activeBotOverrides}`)
+  }
+  if (activeChatOverrides > 0) {
+    lines.push(zh ? `单聊天覆盖中: ${activeChatOverrides} 个` : `Chat overrides active: ${activeChatOverrides}`)
+  }
+  if (totalChatRules > 0) {
+    const botBreakdown = snap.bots
+      .filter((b) => b.chatRuleCount > 0)
+      .map((b) => `${b.name}(${b.chatRuleCount})`)
+      .join(', ')
+    lines.push(
+      zh
+        ? `聊天独立规则: ${totalChatRules} 个${botBreakdown ? ` [${botBreakdown}]` : ''}`
+        : `Chat rules: ${totalChatRules}${botBreakdown ? ` [${botBreakdown}]` : ''}`
+    )
   }
   if (pct !== null && pct < 10) tone = 'danger'
   else if (pct !== null && pct < 20 && tone === 'neutral') tone = 'warning'
@@ -508,9 +617,79 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('state.refresh', async () => {
+    botChatsCache.clear()
     syncMcpRuntime()
     void refreshQuota(orca)
     return publish(orca, true)
+  })
+
+  orca.panels.handle('bot.chats', async (input) => {
+    const botKey = input.botKey?.trim() ?? ''
+    if (!isSafeConfigKey(botKey)) throw invalidParams('无效的 Bot 标识')
+    const force = input.force === true
+    const { bots, agents } = await ensureDiscovery(orca, false)
+    const bot = bots.find((b) => b.key === botKey)
+    if (!bot || !bot.botUuid) {
+      return {
+        botKey,
+        botUuid: null,
+        supported: false,
+        chats: [],
+        cachedAt: Date.now(),
+        error: bot ? 'missing_bot_uuid' : 'bot_not_found'
+      }
+    }
+
+    if (!force) {
+      const cached = botChatsCache.get(botKey)
+      if (cached && Date.now() - cached.fetchedAt < BOT_CHATS_TTL_MS) {
+        return cached.result
+      }
+      const inFlight = botChatsInFlight.get(botKey)
+      if (inFlight) return inFlight
+    }
+
+    const fetchPromise = discoverBotChats(bot.botUuid)
+      .then(async (fetched): Promise<BotChatsResult> => {
+        const result: BotChatsResult = {
+          botKey,
+          botUuid: bot.botUuid,
+          supported: fetched.supported,
+          chats: fetched.chats,
+          cachedAt: Date.now(),
+          error: fetched.error
+        }
+        if (!fetched.error) {
+          botChatsCache.set(botKey, { result, fetchedAt: result.cachedAt })
+          // 仅当已配置聊天的 title 实际发生变化时才静默同步写盘，不主动删除已关闭/历史聊天配置
+          const configPath = getConfigPath()
+          const current = loadConfig(configPath, agents)
+          const existingChats = current.bots[botKey]?.chats
+          if (existingChats) {
+            const changedTitles: Record<string, string> = {}
+            for (const chat of fetched.chats) {
+              const cfgEntry = Object.hasOwn(existingChats, chat.id) ? existingChats[chat.id] : undefined
+              if (cfgEntry && chat.title && cfgEntry.title !== chat.title) {
+                changedTitles[chat.id] = chat.title
+              }
+            }
+            if (Object.keys(changedTitles).length > 0) {
+              const next = applyConfigAction(current, { type: 'syncChatTitles', botKey, titles: changedTitles }, todayIso())
+              saveConfig(next, configPath)
+              await publish(orca)
+            }
+          }
+        }
+        return result
+      })
+      .finally(() => {
+        if (botChatsInFlight.get(botKey) === fetchPromise) {
+          botChatsInFlight.delete(botKey)
+        }
+      })
+
+    botChatsInFlight.set(botKey, fetchPromise)
+    return fetchPromise
   })
 
   orca.panels.handle('quota.refresh', async () => {
@@ -743,6 +922,8 @@ export function deactivate(): void {
     watcher = null
   }
   discovery = null
+  botChatsCache.clear()
+  botChatsInFlight.clear()
   initStoragePromise = null
   updatedFromVersion = null
   mcpRuntimeUpdated = false

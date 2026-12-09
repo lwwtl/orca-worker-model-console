@@ -5,6 +5,8 @@ import type {
   LocalePref,
   QuotaPoolId,
   QuotaWindowKind,
+  ResolutionSource,
+  ScopeLevel,
   SetupPolicy,
   SkillTargetId,
   WorktreePolicy
@@ -123,6 +125,7 @@ export function createDict(locale: Locale) {
     scopeUntil: (iso: string) => (zh ? `临切至 ${shortMd(iso)}` : `Until ${shortMd(iso)}`),
     scopePinned: zh ? '持续覆盖' : 'Pinned override',
     followingCount: (n: number) => (zh ? `${n} 个在线 Bot 跟随` : `${n} online ${n === 1 ? 'bot' : 'bots'} following`),
+    chatRulesSummary: (n: number) => (zh ? `${n} 个聊天独立` : `${n} chat ${n === 1 ? 'rule' : 'rules'}`),
     restoreDefault: zh ? '恢复默认' : 'Restore default',
     notePrefix: (note: string) => (zh ? `备注：${note}` : `Note: ${note}`),
     remainingShort: (headline: string) => (zh ? `剩 ${headline}` : `${headline} left`),
@@ -252,14 +255,16 @@ export function createDict(locale: Locale) {
       ? 'Orca 的 worker-start 暂不支持传入速度，Worker 沿用该 Agent 自身配置。'
       : 'Orca worker-start does not take a speed flag yet; workers inherit the agent setting.',
     targetLabel: zh ? '应用对象' : 'Apply to',
-    targetAll: zh ? '全员' : 'All bots',
-    targetBot: zh ? '指定 Bot' : 'One bot',
+    targetAll: zh ? '全部 Bot' : 'All Bots',
+    targetBot: zh ? '指定 Bot' : 'Specific Bot',
+    targetChat: zh ? '指定聊天' : 'Specific Chat',
     modeLabel: zh ? '生效方式' : 'Mode',
     modeToday: zh ? '仅今日' : 'Today',
     modeDate: zh ? '指定日期' : 'Until date',
     modePinned: zh ? '持续覆盖' : 'Pin override',
     modeDefault: zh ? '设为默认' : 'Set default',
     modeBotDefault: zh ? 'Bot 默认' : 'Bot default',
+    modeChatDefault: zh ? '设为聊天默认' : 'Set as chat default',
     modeHintGlobal(mode: 'today' | 'date' | 'permanent' | 'default'): string {
       if (mode === 'today') return zh ? '仅今日临时覆盖全员，次日自动恢复默认。' : 'Overrides all bots today only; resets tomorrow.'
       if (mode === 'date') return zh ? '临时覆盖全员至指定日期（含当天），到期自动恢复。' : 'Overrides all bots through the chosen date (inclusive).'
@@ -272,10 +277,29 @@ export function createDict(locale: Locale) {
       if (mode === 'permanent') return zh ? '持续覆盖该 Bot（高于全局覆盖），直到手动清除。' : 'Pins this bot (above global override) until cleared.'
       return zh ? '设为该 Bot 的长期专属默认（未设全局覆盖时生效）。' : 'Baseline default for this bot when no global override is active.'
     },
+    modeHintChat(mode: 'today' | 'date' | 'permanent' | 'default'): string {
+      if (mode === 'today') return zh ? '仅今日覆盖该聊天（最高规则优先级），次日恢复。' : 'Overrides this chat today only (highest rule priority).'
+      if (mode === 'date') return zh ? '覆盖该聊天至指定日期（含当天），到期自动恢复。' : 'Overrides this chat through the chosen date.'
+      if (mode === 'permanent') return zh ? '持续覆盖该聊天（压过 Bot 与全局覆盖），直到手动清除。' : 'Pins this chat (above bot & global overrides) until cleared.'
+      return zh ? '设为该聊天的专属默认（未设全局/Bot 覆盖时生效）。' : 'Baseline default for this chat when no global or bot override is active.'
+    },
     dateFieldLabel: zh ? '有效至（含当天）' : 'Valid through (inclusive)',
     noteFieldLabel: zh ? '备注（可选）' : 'Note (optional)',
     notePlaceholder: zh ? '例如：复杂重构期间切高阶模型' : 'e.g. Heavy refactor sprint',
     botFieldLabel: 'Bot',
+    chatFieldLabel: zh ? '聊天' : 'Chat',
+    chatSearchPlaceholder: zh ? '搜索聊天标题或 ID...' : 'Search chat title or ID...',
+    chatLoading: zh ? '正在加载聊天列表...' : 'Loading chats...',
+    chatLoadFailed: (err: string) => (zh ? `加载聊天列表失败：${err}` : `Failed to load chats: ${err}`),
+    chatUnsupported: zh ? '当前 Bot 暂不支持查询活跃聊天列表。' : 'Chat discovery is unavailable for this bot.',
+    chatEmpty: zh ? '暂无活跃聊天。' : 'No active chats found.',
+    chatNoMatch: zh ? '没有匹配的聊天' : 'No matching chats',
+    chatListCapHint: (shown: number, total: number) =>
+      zh ? `显示前 ${shown} / ${total} 个活跃聊天，输入关键词筛选` : `Showing ${shown} of ${total} active chats — type to filter`,
+    chatHomeBadge: 'Home',
+    chatConfiguredBadge: zh ? '已配规则' : 'Configured',
+    chatClosedBadge: zh ? '已关闭/历史聊天' : 'Closed / Historical',
+    refreshChats: zh ? '刷新聊天列表' : 'Refresh chats',
     poolRemainingHint: (headline: string) => (zh ? `该池剩余 ${headline}` : `${headline} left in this pool`),
     appliedNotice(target: string, mode: 'today' | 'date' | 'permanent' | 'default', label: string, date?: string): string {
       if (mode === 'default') return zh ? `${target}默认模型已更新为 ${label}` : `${target} default updated to ${label}`
@@ -294,13 +318,19 @@ export function createDict(locale: Locale) {
     noBotsFound: zh ? '暂未发现本地 Orca Bot' : 'No local Orca bots found',
     statusPaused: zh ? '已暂停' : 'Paused',
     statusOffline: zh ? '离线' : 'Offline',
-    sourceLabel(source: 'bot.override' | 'global.override' | 'bot.default' | 'global.default', expires: string | null | undefined, today: string): string {
+    sourceLabel(source: ResolutionSource, expires: string | null | undefined, today: string): string {
       const until = expires === today ? (zh ? '今日' : 'today') : expires ? (zh ? `至 ${shortMd(expires)}` : `until ${shortMd(expires)}`) : zh ? '持续' : 'pinned'
       switch (source) {
+        case 'explicit':
+          return zh ? '本轮显式指定' : 'Explicit turn'
+        case 'chat.override':
+          return zh ? `聊天覆盖 · ${until}` : `Chat override · ${until}`
         case 'bot.override':
           return zh ? `独立覆盖 · ${until}` : `Bot override · ${until}`
         case 'global.override':
           return zh ? `跟随全局覆盖 · ${until}` : `Global override · ${until}`
+        case 'chat.default':
+          return zh ? '聊天专属默认' : 'Chat default'
         case 'bot.default':
           return zh ? '专属默认' : 'Bot default'
         case 'global.default':
@@ -309,6 +339,49 @@ export function createDict(locale: Locale) {
     },
     shadowedDefaultHint: (spec: string) =>
       zh ? `专属默认 ${spec}（当前被全局覆盖暂时压住）` : `Bot default ${spec} (paused by global override)`,
+    chatShadowedDefaultHint: (spec: string) =>
+      zh ? `聊天默认 ${spec}（当前被更高优先级覆盖压住）` : `Chat default ${spec} (paused by higher override)`,
+    botChatRulesBadge: (n: number) => (zh ? `+${n} 聊天独立` : `+${n} chat ${n === 1 ? 'rule' : 'rules'}`),
+    chatSectionTitle: zh ? '按聊天指定' : 'Per-Chat Rules',
+    addChatRuleBtn: zh ? '+ 选择聊天添加规则' : '+ Add chat rule',
+    chatNoRulesYet: zh ? '暂无按聊天独立配置，可点击上方按钮为指定聊天添加规则。' : 'No per-chat rules yet. Pick a chat above to add one.',
+    chatInheritLabel: zh ? '跟随上层' : 'Inherit',
+    chatFallbackLabel: zh ? '聊天备用模型 (--fallback)' : 'Chat fallback (--fallback)',
+    chatFallbackFollow: zh ? '跟随 Bot / 全局' : 'Follow bot / global',
+    chatDispatchTitle: zh ? '聊天派发策略' : 'Chat dispatch policies',
+    chatClearOverrideBtn: zh ? '清覆盖' : 'Clear override',
+    chatClearAllBtn: zh ? '清除规则' : 'Clear',
+    scopeSourceTag: (lvl: ScopeLevel) =>
+      lvl === 'chat' ? (zh ? '聊天独立' : 'Chat') : lvl === 'bot' ? (zh ? 'Bot 独立' : 'Bot') : zh ? '跟随全局' : 'Global',
+    chatUpdatedNotice: (name: string) => (zh ? `已更新聊天「${name}」的模型配置` : `Updated model for chat "${name}"`),
+    chatClearedOverrideNotice: (name: string) => (zh ? `已清除聊天「${name}」的独立覆盖` : `Cleared override for chat "${name}"`),
+    chatClearedAllNotice: (name: string) => (zh ? `已清除聊天「${name}」的全部独立规则` : `Cleared all rules for chat "${name}"`),
+    chatSavedFallbackNotice: (name: string) => (zh ? `已保存聊天「${name}」的备用模型` : `Saved fallback model for chat "${name}"`),
+    chatClearedFallbackNotice: (name: string) => (zh ? `聊天「${name}」的备用模型已恢复跟随上层` : `Chat "${name}" fallback now follows bot/global`),
+    chatSavedWorktreeNotice: (name: string, policy: WorktreePolicy | null) =>
+      !policy
+        ? zh
+          ? `聊天「${name}」工作区挂载已恢复跟随上层`
+          : `Chat "${name}" worktree now follows bot/global`
+        : zh
+          ? `聊天「${name}」工作区挂载已更新`
+          : `Updated worktree placement for chat "${name}"`,
+    chatSavedKeepOpenNotice: (name: string, val: boolean | null) =>
+      val === null
+        ? zh
+          ? `聊天「${name}」完工保留已恢复跟随上层`
+          : `Chat "${name}" keep-open now follows bot/global`
+        : zh
+          ? `聊天「${name}」完工保留已设为：${val ? '保留' : '自动回收'}`
+          : `Chat "${name}" keep-open set to: ${val ? 'Keep open' : 'Auto-close'}`,
+    chatSavedSetupNotice: (name: string, policy: SetupPolicy | null) =>
+      !policy
+        ? zh
+          ? `聊天「${name}」Setup Hook 已恢复跟随上层`
+          : `Chat "${name}" setup hook now follows bot/global`
+        : zh
+          ? `聊天「${name}」Setup Hook 已设为：${policy}`
+          : `Chat "${name}" setup hook set to: ${policy}`,
     botUpdatedNotice: (name: string) => (zh ? `已更新 ${name} 的模型配置` : `Updated model for ${name}`),
     botClearedOverrideNotice: (name: string) => (zh ? `已清除 ${name} 的独立覆盖` : `Cleared override for ${name}`),
     botClearedDefaultNotice: (name: string) => (zh ? `${name} 已恢复跟随全员` : `${name} now follows global model`),

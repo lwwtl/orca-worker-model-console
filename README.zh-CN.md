@@ -45,13 +45,18 @@
 - **清晰的四态切换语义**：
   - **仅今日（Today）**：当日生效，次日自动恢复默认；
   - **指定日期（Until date）**：生效至指定 `YYYY-MM-DD`（含当天），到期自动恢复；
-  - **持续覆盖（Pin override）**：持续生效（高于 Bot 专属默认），直到手动点「恢复默认」；
-  - **设为默认（Set default）**：更新长期默认配置（支持全员或单 Bot）。
-- **四级优先级解析**（高 → 低）：
+  - **持续覆盖（Pin override）**：持续生效（高于默认规则），直到手动清除；
+  - **设为默认（Set default）**：更新长期默认配置（支持全员、单 Bot 或单聊天）。
+- **按聊天独立配置与 7 级对称优先级**（高 → 低）：
   1. Owner 本轮对话显式指定的模型
-  2. 单 Bot 临时/持续覆盖
-  3. 全局临时/持续覆盖
-  4. 单 Bot 专属默认 → 全局默认
+  2. 单聊天临时/持续覆盖
+  3. 单 Bot 临时/持续覆盖
+  4. 全局临时/持续覆盖
+  5. 单聊天专属默认
+  6. 单 Bot 专属默认
+  7. 全局默认
+  - `fallback` 与派发策略（`--worktree`、`--keep-open`、`--setup`）统一按 `聊天 → Bot → 全局` 三层继承。
+  - **引擎差异感知（MCP + CLI 混合双轨）**：Antigravity 与 Claude Bot 会自动向 MCP 进程注入 `ORCA_AGENT_SESSION_ID`，调用 `resolve_worker_model` 即可无感识别当前聊天；**Codex** 仅向 Shell 子进程注入该变量而不透传给 MCP，因此 Codex Bot 优先使用 CLI `$(worker-model flags --bot <key> --with-dispatch)`（若 MCP 调用未传 `chat`、环境无 `ORCA_AGENT_SESSION_ID` 且目标 Bot 存在聊天级规则，MCP 会返回 `chatContextMissing: true` 与明确告警，绝不静默出错）。
 - **内置零依赖 MCP Server（`worker-model`）**：通过 `contributes.mcpServers` 自动注册到 Orca `Settings → MCP servers → From plugins`，插件激活或升级时自动同步 `~/.orca/worker-model/mcp.mjs`，跨 macOS / Linux / Windows 免手工部署。
 - **一站式接入中心（设置 → 接入）**：
   - **Bot `SOUL.md` 托管规则**：写入带版本标记的注释区块，支持预览、一键批量升级/接入全部在线 Bot 与无损移除；
@@ -88,10 +93,10 @@ orca plugin install lwwtl/orca-worker-model-console
 
 | 工具名 | 说明 |
 | --- | --- |
-| `resolve_worker_model` | 按 Bot 或全局解析当前生效的 `--agent / --model / --effort` 参数及回退模型（新任务始终从主模型起跑，`fallback: true` 仅限当前任务因配额耗尽或持续不可用失败后的单次重试）。 |
-| `get_worker_model_status` | 查看全局生效状态、默认/回退配置、覆盖状态、预设及各 Bot 解析结果。 |
-| `set_worker_model` | 切换全局或单 Bot 模型（支持 `today` / `date` / `locked` / `default` 或预设别名）。 |
-| `clear_worker_model_override` | 清除全局覆盖、单 Bot 覆盖（可选清除单 Bot 默认）或恢复全部默认。 |
+| `resolve_worker_model` | 按 Bot / 聊天解析当前生效的 `--agent / --model / --effort` 参数及回退模型（缺省自动读取 `ORCA_AGENT_SESSION_ID`；若无环境变量且 Bot 配有聊天规则，返回 `chatContextMissing: true` 告警；新任务始终从主模型起跑，`fallback: true` 仅限当前任务失败后的单次重试）。 |
+| `get_worker_model_status` | 查看全局生效状态、默认/回退配置、覆盖状态、预设、各 Bot 及各聊天规则解析结果。 |
+| `set_worker_model` | 切换全局、单 Bot 或单聊天（`chat: "<id>"` 或 `"current"`）模型（支持 `today` / `date` / `locked` / `default` 或预设别名）及派发策略。 |
+| `clear_worker_model_override` | 清除全局覆盖、单 Bot 或单聊天覆盖（可选清除对应默认）或恢复全部默认。 |
 
 ### 可选 CLI 命令
 
@@ -99,22 +104,27 @@ orca plugin install lwwtl/orca-worker-model-console
 
 ```sh
 worker-model flags --bot my-bot --with-dispatch
+worker-model flags --bot my-bot --chat <chatId> --with-dispatch
 worker-model flags --bot my-bot --with-dispatch --reuse
 worker-model flags --bot my-bot --fallback
 worker-model worktree set new-child
-worker-model keep-open set on
+worker-model keep-open set on --bot my-bot --current-chat
 worker-model setup set skip --bot reviewer
 worker-model show --json
 worker-model use claude claude-opus-4-5 high --today --note "重构"
+worker-model use codex gpt-5.2-codex max --bot reviewer --chat <chatId> --today
 worker-model default antigravity gemini-2.5-pro high
 worker-model reset --all
 ```
+
+> 读取类命令（`flags` / `dispatch-flags` / `worktree` / `keep-open` / `setup` / `show`）未传 `--chat` 时自动读取 `ORCA_AGENT_SESSION_ID`；写入类命令（`use` / `default` / `fallback` / `reset` / `* set`）仅在显式传入 `--chat <id>` 或 `--current-chat` 时才修改聊天级规则。
 
 ---
 
 ## 隐私、本地只读访问与安全
 
-- **完全本地运行**：所有模型规则、Bot 配置与面板偏好均保存在本机（`~/.orca/worker-model.json` 与 Orca 插件存储），不上传任何数据。
+- **完全本地运行**：所有模型规则、Bot / 聊天配置与面板偏好均保存在本机（`~/.orca/worker-model.json` 与 Orca 插件存储），不上传任何数据。
+- **官方 CLI 按需发现聊天列表**：仅当你在浮层选择「指定聊天」或展开 Bot 的「按聊天指定」时，插件才按需调用官方只读命令 `orca bot chats --bot <botUuid> --json`（内存缓存 30 秒，绝不直连 Orca 私有会话数据库），并立即裁剪丢弃 `lastAsked` / `lastSaid` 正文，仅保留 `{ id, title, home, lastActivityAt }`。
 - **本地只读模型目录发现（官方 Host API 就绪前临时方案）**：在 Orca 尚未开放官方模型发现 Host API 期间，插件仅在本机以**严格只读**方式读取以下文件用于展示可选 Agent 与模型目录，绝不修改原文件，也不向任何外部服务上传数据：
   - Orca 内部模型缓存库 `agent-model-catalog.db`（以 `{ readOnly: true }` 只读模式打开，位于 macOS `~/Library/Application Support/orca/`、Windows `%APPDATA%\orca\` 或 Linux `${XDG_CONFIG_HOME:-~/.config}/orca/`）；
   - `~/.claude/settings.json`（仅读取 `modelPicker.options` 中的 Claude 模型选项）；

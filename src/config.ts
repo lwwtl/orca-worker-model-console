@@ -3,12 +3,15 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type {
   BotOverrideConfig,
+  ChatOverrideConfig,
   ConfigAction,
   DiscoveredAgent,
   ModelSpec,
   OverrideMode,
+  OverrideScopeConfig,
   OverrideSpec,
   ResolutionSource,
+  ScopeLevel,
   SetupPolicy,
   WorkerModelConfig,
   WorktreePolicy
@@ -46,42 +49,156 @@ export function formatSetupFlag(setup: SetupPolicy): string | null {
   return setup === 'run' || setup === 'skip' ? `--setup ${setup}` : null
 }
 
+const FORBIDDEN_CONFIG_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
+
+export function isSafeConfigKey(raw: unknown): raw is string {
+  if (typeof raw !== 'string') return false
+  const trimmed = raw.trim()
+  if (!trimmed || raw !== trimmed) return false
+  if (FORBIDDEN_CONFIG_KEYS.has(trimmed)) return false
+  if (/[\u0000-\u001f\u007f]/.test(trimmed)) return false
+  return true
+}
+
+export function assertSafeChatId(raw: unknown): string {
+  if (typeof raw !== 'string') throw new Error('无效的聊天 ID。')
+  const trimmed = raw.trim()
+  if (!trimmed || raw !== trimmed || /\s/.test(raw) || /[\u0000-\u001f\u007f]/.test(raw) || FORBIDDEN_CONFIG_KEYS.has(trimmed)) {
+    throw new Error(`无效的聊天 ID [${String(raw)}]。`)
+  }
+  return trimmed
+}
+
+function assertSafeBotKeyConfig(raw: unknown): string {
+  if (typeof raw !== 'string') throw new Error('Bot 标识不能为空。')
+  const trimmed = raw.trim()
+  if (!isSafeConfigKey(trimmed)) {
+    throw new Error(`无效的 Bot 标识 [${String(raw)}]。`)
+  }
+  return trimmed
+}
+
+function getSafeBotEntry(config: WorkerModelConfig, botKey?: string | null): BotOverrideConfig | undefined {
+  if (!botKey || !isSafeConfigKey(botKey) || !Object.hasOwn(config.bots, botKey)) return undefined
+  return config.bots[botKey]
+}
+
+function getSafeChatEntry(
+  config: WorkerModelConfig,
+  botKey?: string | null,
+  chatId?: string | null
+): ChatOverrideConfig | undefined {
+  const botEntry = getSafeBotEntry(config, botKey)
+  if (!botEntry?.chats || !chatId || !isSafeConfigKey(chatId) || !Object.hasOwn(botEntry.chats, chatId)) {
+    return undefined
+  }
+  return botEntry.chats[chatId]
+}
+
+export function resolveWorktree(
+  config: WorkerModelConfig,
+  botKey?: string | null,
+  chatId?: string | null
+): { policy: WorktreePolicy; source: ScopeLevel } {
+  const chatPolicy = parseWorktreePolicy(getSafeChatEntry(config, botKey, chatId)?.worktree)
+  if (chatPolicy) return { policy: chatPolicy, source: 'chat' }
+  const botPolicy = parseWorktreePolicy(getSafeBotEntry(config, botKey)?.worktree)
+  if (botPolicy) return { policy: botPolicy, source: 'bot' }
+  return { policy: parseWorktreePolicy(config.worktree) ?? 'auto', source: 'global' }
+}
+
 export function resolveWorktreeForBot(
   config: WorkerModelConfig,
   botKey?: string | null
 ): { policy: WorktreePolicy; source: 'bot' | 'global' } {
-  const botPolicy = botKey ? parseWorktreePolicy(config.bots[botKey]?.worktree) : null
+  const botPolicy = parseWorktreePolicy(getSafeBotEntry(config, botKey)?.worktree)
   if (botPolicy) return { policy: botPolicy, source: 'bot' }
   return { policy: parseWorktreePolicy(config.worktree) ?? 'auto', source: 'global' }
+}
+
+export function resolveKeepOpen(
+  config: WorkerModelConfig,
+  botKey?: string | null,
+  chatId?: string | null
+): { value: boolean; source: ScopeLevel } {
+  const chatVal = getSafeChatEntry(config, botKey, chatId)?.keepOpen
+  if (typeof chatVal === 'boolean') return { value: chatVal, source: 'chat' }
+  const botVal = getSafeBotEntry(config, botKey)?.keepOpen
+  if (typeof botVal === 'boolean') return { value: botVal, source: 'bot' }
+  return { value: config.keepOpen === true, source: 'global' }
 }
 
 export function resolveKeepOpenForBot(
   config: WorkerModelConfig,
   botKey?: string | null
 ): { value: boolean; source: 'bot' | 'global' } {
-  const botVal = botKey ? config.bots[botKey]?.keepOpen : undefined
+  const botVal = getSafeBotEntry(config, botKey)?.keepOpen
   if (typeof botVal === 'boolean') return { value: botVal, source: 'bot' }
   return { value: config.keepOpen === true, source: 'global' }
+}
+
+export function resolveSetup(
+  config: WorkerModelConfig,
+  botKey?: string | null,
+  chatId?: string | null
+): { policy: SetupPolicy; source: ScopeLevel } {
+  const chatPolicy = parseSetupPolicy(getSafeChatEntry(config, botKey, chatId)?.setup)
+  if (chatPolicy) return { policy: chatPolicy, source: 'chat' }
+  const botPolicy = parseSetupPolicy(getSafeBotEntry(config, botKey)?.setup)
+  if (botPolicy) return { policy: botPolicy, source: 'bot' }
+  return { policy: parseSetupPolicy(config.setup) ?? 'inherit', source: 'global' }
 }
 
 export function resolveSetupForBot(
   config: WorkerModelConfig,
   botKey?: string | null
 ): { policy: SetupPolicy; source: 'bot' | 'global' } {
-  const botPolicy = botKey ? parseSetupPolicy(config.bots[botKey]?.setup) : null
+  const botPolicy = parseSetupPolicy(getSafeBotEntry(config, botKey)?.setup)
   if (botPolicy) return { policy: botPolicy, source: 'bot' }
   return { policy: parseSetupPolicy(config.setup) ?? 'inherit', source: 'global' }
 }
 
-function botEntryHasFields(entry: BotOverrideConfig): boolean {
+export function resolveFallback(
+  config: WorkerModelConfig,
+  botKey?: string | null,
+  chatId?: string | null
+): { spec: ModelSpec; source: ScopeLevel } {
+  const chatFb = getSafeChatEntry(config, botKey, chatId)?.fallback
+  if (chatFb?.agent) return { spec: chatFb, source: 'chat' }
+  const botFb = getSafeBotEntry(config, botKey)?.fallback
+  if (botFb?.agent) return { spec: botFb, source: 'bot' }
+  return { spec: config.fallback, source: 'global' }
+}
+
+export function resolveFallbackForBot(
+  config: WorkerModelConfig,
+  botKey?: string | null
+): { spec: ModelSpec; source: 'bot' | 'global' } {
+  const botFb = getSafeBotEntry(config, botKey)?.fallback
+  if (botFb?.agent) return { spec: botFb, source: 'bot' }
+  return { spec: config.fallback, source: 'global' }
+}
+
+export function scopeEntryHasFields(entry: OverrideScopeConfig | null | undefined): boolean {
   return Boolean(
-    entry.default ||
-      entry.override ||
-      entry.fallback ||
-      entry.worktree ||
-      typeof entry.keepOpen === 'boolean' ||
-      entry.setup
+    entry &&
+      (entry.default ||
+        entry.override ||
+        entry.fallback ||
+        entry.worktree ||
+        typeof entry.keepOpen === 'boolean' ||
+        entry.setup)
   )
+}
+
+export function chatEntryHasFields(entry: ChatOverrideConfig | null | undefined): boolean {
+  return scopeEntryHasFields(entry)
+}
+
+export function botEntryHasFields(entry: BotOverrideConfig | null | undefined): boolean {
+  if (!entry) return false
+  if (scopeEntryHasFields(entry)) return true
+  return Boolean(entry.chats && Object.keys(entry.chats).length > 0)
 }
 
 export function getUserHome(): string {
@@ -194,6 +311,32 @@ function sanitizeOverride(raw: unknown): OverrideSpec | null {
   return out
 }
 
+function normalizeScopeFields(entry: Record<string, unknown>): OverrideScopeConfig {
+  const normalized: OverrideScopeConfig = {}
+  if (entry.default && typeof entry.default === 'object') {
+    try {
+      normalized.default = sanitizeSpec(entry.default)
+    } catch {
+      // ignore malformed entry
+    }
+  }
+  const ov = sanitizeOverride(entry.override)
+  if (ov) normalized.override = ov
+  if (entry.fallback && typeof entry.fallback === 'object') {
+    try {
+      normalized.fallback = sanitizeSpec(entry.fallback)
+    } catch {
+      // ignore malformed entry
+    }
+  }
+  const wt = parseWorktreePolicy(entry.worktree)
+  if (wt) normalized.worktree = wt
+  if (typeof entry.keepOpen === 'boolean') normalized.keepOpen = entry.keepOpen
+  const st = parseSetupPolicy(entry.setup)
+  if (st) normalized.setup = st
+  return normalized
+}
+
 export function normalizeConfig(raw: unknown, seed: WorkerModelConfig = cloneDefault()): WorkerModelConfig {
   if (!raw || typeof raw !== 'object') return JSON.parse(JSON.stringify(seed)) as WorkerModelConfig
   const obj = raw as Record<string, unknown>
@@ -212,41 +355,43 @@ export function normalizeConfig(raw: unknown, seed: WorkerModelConfig = cloneDef
 
   if (obj.bots && typeof obj.bots === 'object') {
     for (const [key, val] of Object.entries(obj.bots as Record<string, unknown>)) {
-      if (!key.trim() || !val || typeof val !== 'object') continue
+      const botKey = key.trim()
+      if (!isSafeConfigKey(botKey) || !val || typeof val !== 'object') continue
       const entry = val as Record<string, unknown>
-      const normalized: BotOverrideConfig = {}
-      if (entry.default && typeof entry.default === 'object') {
-        try {
-          normalized.default = sanitizeSpec(entry.default)
-        } catch {
-          // ignore malformed entry
+      const normalized: BotOverrideConfig = normalizeScopeFields(entry)
+
+      if (entry.chats && typeof entry.chats === 'object') {
+        const chats: Record<string, ChatOverrideConfig> = {}
+        for (const [rawChatId, chatVal] of Object.entries(entry.chats as Record<string, unknown>)) {
+          if (!isSafeConfigKey(rawChatId) || /\s/.test(rawChatId) || !chatVal || typeof chatVal !== 'object') continue
+          const chatRec = chatVal as Record<string, unknown>
+          const normalizedChat: ChatOverrideConfig = normalizeScopeFields(chatRec)
+          if (!chatEntryHasFields(normalizedChat)) continue
+          if (typeof chatRec.title === 'string' && chatRec.title.trim()) {
+            normalizedChat.title = chatRec.title.trim().slice(0, 160)
+          }
+          if (typeof chatRec.updatedAt === 'string' && chatRec.updatedAt.trim()) {
+            normalizedChat.updatedAt = chatRec.updatedAt.trim().slice(0, 40)
+          }
+          chats[rawChatId] = normalizedChat
+        }
+        if (Object.keys(chats).length > 0) {
+          normalized.chats = chats
         }
       }
-      const ov = sanitizeOverride(entry.override)
-      if (ov) normalized.override = ov
-      if (entry.fallback && typeof entry.fallback === 'object') {
-        try {
-          normalized.fallback = sanitizeSpec(entry.fallback)
-        } catch {
-          // ignore malformed entry
-        }
-      }
-      const wt = parseWorktreePolicy(entry.worktree)
-      if (wt) normalized.worktree = wt
-      if (typeof entry.keepOpen === 'boolean') normalized.keepOpen = entry.keepOpen
-      const st = parseSetupPolicy(entry.setup)
-      if (st) normalized.setup = st
+
       if (botEntryHasFields(normalized)) {
-        out.bots[key.trim()] = normalized
+        out.bots[botKey] = normalized
       }
     }
   }
 
   if (obj.presets && typeof obj.presets === 'object') {
     for (const [name, val] of Object.entries(obj.presets as Record<string, unknown>)) {
-      if (!name.trim() || !val || typeof val !== 'object') continue
+      const presetName = name.trim()
+      if (!isSafeConfigKey(presetName) || !val || typeof val !== 'object') continue
       try {
-        out.presets[name.trim()] = sanitizeSpec(val)
+        out.presets[presetName] = sanitizeSpec(val)
       } catch {
         // ignore malformed preset
       }
@@ -291,22 +436,48 @@ export function isOverrideActive(override: OverrideSpec | null | undefined, toda
   return today <= override.expires
 }
 
-export function resolveEffectiveForBot(
+export function resolveEffective(
   config: WorkerModelConfig,
-  botKey?: string | null,
-  today = todayIso()
+  opts: {
+    botKey?: string | null
+    chatId?: string | null
+    explicit?: ModelSpec | null
+    today?: string
+  } = {}
 ): { spec: OverrideSpec; source: ResolutionSource } {
-  const botCfg = botKey ? config.bots[botKey] : undefined
+  const today = opts.today ?? todayIso()
+  if (opts.explicit?.agent) {
+    return { spec: sanitizeSpec(opts.explicit), source: 'explicit' }
+  }
+  const botCfg = getSafeBotEntry(config, opts.botKey)
+  const chatCfg = getSafeChatEntry(config, opts.botKey, opts.chatId)
+
+  if (chatCfg?.override && isOverrideActive(chatCfg.override, today)) {
+    return { spec: chatCfg.override, source: 'chat.override' }
+  }
   if (botCfg?.override && isOverrideActive(botCfg.override, today)) {
     return { spec: botCfg.override, source: 'bot.override' }
   }
   if (config.override && isOverrideActive(config.override, today)) {
     return { spec: config.override, source: 'global.override' }
   }
+  if (chatCfg?.default?.agent) {
+    return { spec: chatCfg.default, source: 'chat.default' }
+  }
   if (botCfg?.default?.agent) {
     return { spec: botCfg.default, source: 'bot.default' }
   }
   return { spec: config.default, source: 'global.default' }
+}
+
+export function resolveEffectiveForBot(
+  config: WorkerModelConfig,
+  botKey?: string | null,
+  today = todayIso(),
+  chatId?: string | null,
+  explicit?: ModelSpec | null
+): { spec: OverrideSpec; source: ResolutionSource } {
+  return resolveEffective(config, { botKey, chatId, explicit, today })
 }
 
 function shellQuote(arg: string): string {
@@ -349,6 +520,45 @@ function buildOverride(
     out.note = note.trim().slice(0, 120)
   }
   return out
+}
+
+function mutateChatConfig(
+  next: WorkerModelConfig,
+  rawBotKey: string,
+  rawChatId: string,
+  title: string | undefined,
+  mutator: (entry: ChatOverrideConfig) => void
+): WorkerModelConfig {
+  const botKey = assertSafeBotKeyConfig(rawBotKey)
+  const chatId = assertSafeChatId(rawChatId)
+  const botEntry = next.bots[botKey] ?? {}
+  const chats = botEntry.chats ?? {}
+  const chatEntry = chats[chatId] ?? {}
+
+  mutator(chatEntry)
+
+  if (typeof title === 'string' && title.trim()) {
+    chatEntry.title = title.trim().slice(0, 160)
+  }
+  if (chatEntryHasFields(chatEntry)) {
+    chatEntry.updatedAt = new Date().toISOString()
+    chats[chatId] = chatEntry
+  } else {
+    delete chats[chatId]
+  }
+
+  if (Object.keys(chats).length > 0) {
+    botEntry.chats = chats
+  } else {
+    delete botEntry.chats
+  }
+
+  if (botEntryHasFields(botEntry)) {
+    next.bots[botKey] = botEntry
+  } else {
+    delete next.bots[botKey]
+  }
+  return next
 }
 
 export function applyConfigAction(
@@ -395,15 +605,14 @@ export function applyConfigAction(
       return next
     }
     case 'setBotOverride': {
-      const botKey = action.botKey.trim()
-      if (!botKey) throw new Error('Bot 标识不能为空。')
+      const botKey = assertSafeBotKeyConfig(action.botKey)
       const entry = next.bots[botKey] ?? {}
       entry.override = buildOverride(action.spec, action.mode, action.expires, action.note, today)
       next.bots[botKey] = entry
       return next
     }
     case 'clearBotOverride': {
-      const botKey = action.botKey.trim()
+      const botKey = assertSafeBotKeyConfig(action.botKey)
       const entry = next.bots[botKey]
       if (entry) {
         delete entry.override
@@ -412,8 +621,7 @@ export function applyConfigAction(
       return next
     }
     case 'setBotDefault': {
-      const botKey = action.botKey.trim()
-      if (!botKey) throw new Error('Bot 标识不能为空。')
+      const botKey = assertSafeBotKeyConfig(action.botKey)
       if (action.spec === null) {
         const entry = next.bots[botKey]
         if (entry) {
@@ -427,9 +635,23 @@ export function applyConfigAction(
       }
       return next
     }
+    case 'setBotFallback': {
+      const botKey = assertSafeBotKeyConfig(action.botKey)
+      if (action.spec === null) {
+        const entry = next.bots[botKey]
+        if (entry) {
+          delete entry.fallback
+          if (!botEntryHasFields(entry)) delete next.bots[botKey]
+        }
+      } else {
+        const entry = next.bots[botKey] ?? {}
+        entry.fallback = sanitizeSpec(action.spec)
+        next.bots[botKey] = entry
+      }
+      return next
+    }
     case 'setBotWorktree': {
-      const botKey = action.botKey.trim()
-      if (!botKey) throw new Error('Bot 标识不能为空。')
+      const botKey = assertSafeBotKeyConfig(action.botKey)
       if (action.worktree === null) {
         const entry = next.bots[botKey]
         if (entry) {
@@ -446,8 +668,7 @@ export function applyConfigAction(
       return next
     }
     case 'setBotKeepOpen': {
-      const botKey = action.botKey.trim()
-      if (!botKey) throw new Error('Bot 标识不能为空。')
+      const botKey = assertSafeBotKeyConfig(action.botKey)
       if (action.keepOpen === null) {
         const entry = next.bots[botKey]
         if (entry) {
@@ -462,8 +683,7 @@ export function applyConfigAction(
       return next
     }
     case 'setBotSetup': {
-      const botKey = action.botKey.trim()
-      if (!botKey) throw new Error('Bot 标识不能为空。')
+      const botKey = assertSafeBotKeyConfig(action.botKey)
       if (action.setup === null) {
         const entry = next.bots[botKey]
         if (entry) {
@@ -479,22 +699,108 @@ export function applyConfigAction(
       }
       return next
     }
+    case 'setChatOverride': {
+      return mutateChatConfig(next, action.botKey, action.chatId, action.title, (entry) => {
+        entry.override = buildOverride(action.spec, action.mode, action.expires, action.note, today)
+      })
+    }
+    case 'clearChatOverride': {
+      return mutateChatConfig(next, action.botKey, action.chatId, undefined, (entry) => {
+        delete entry.override
+      })
+    }
+    case 'setChatDefault': {
+      return mutateChatConfig(next, action.botKey, action.chatId, action.title, (entry) => {
+        if (action.spec === null) delete entry.default
+        else entry.default = sanitizeSpec(action.spec)
+      })
+    }
+    case 'setChatFallback': {
+      return mutateChatConfig(next, action.botKey, action.chatId, action.title, (entry) => {
+        if (action.spec === null) delete entry.fallback
+        else entry.fallback = sanitizeSpec(action.spec)
+      })
+    }
+    case 'setChatWorktree': {
+      return mutateChatConfig(next, action.botKey, action.chatId, action.title, (entry) => {
+        if (action.worktree === null) {
+          delete entry.worktree
+        } else {
+          const policy = parseWorktreePolicy(action.worktree)
+          if (!policy) throw new Error('无效的工作区挂载策略。')
+          entry.worktree = policy
+        }
+      })
+    }
+    case 'setChatKeepOpen': {
+      return mutateChatConfig(next, action.botKey, action.chatId, action.title, (entry) => {
+        if (action.keepOpen === null) delete entry.keepOpen
+        else entry.keepOpen = action.keepOpen === true
+      })
+    }
+    case 'setChatSetup': {
+      return mutateChatConfig(next, action.botKey, action.chatId, action.title, (entry) => {
+        if (action.setup === null) {
+          delete entry.setup
+        } else {
+          const policy = parseSetupPolicy(action.setup)
+          if (!policy) throw new Error('无效的 Setup Hook 策略。')
+          entry.setup = policy
+        }
+      })
+    }
+    case 'clearChatConfig': {
+      const botKey = assertSafeBotKeyConfig(action.botKey)
+      const chatId = assertSafeChatId(action.chatId)
+      const entry = next.bots[botKey]
+      if (entry?.chats) {
+        delete entry.chats[chatId]
+        if (Object.keys(entry.chats).length === 0) delete entry.chats
+        if (!botEntryHasFields(entry)) delete next.bots[botKey]
+      }
+      return next
+    }
+    case 'syncChatTitles': {
+      const botKey = assertSafeBotKeyConfig(action.botKey)
+      const entry = next.bots[botKey]
+      if (!entry?.chats) return next
+      for (const [chatId, rawTitle] of Object.entries(action.titles)) {
+        if (!isSafeConfigKey(chatId) || /\s/.test(chatId) || !Object.hasOwn(entry.chats, chatId)) continue
+        const cleanTitle = typeof rawTitle === 'string' ? rawTitle.trim().slice(0, 160) : ''
+        if (!cleanTitle) continue
+        const chatEntry = entry.chats[chatId]
+        if (chatEntry && chatEntryHasFields(chatEntry) && chatEntry.title !== cleanTitle) {
+          chatEntry.title = cleanTitle
+        }
+      }
+      return next
+    }
     case 'resetAllOverrides': {
       next.override = null
       for (const [botKey, entry] of Object.entries(next.bots)) {
         delete entry.override
+        if (entry.chats) {
+          for (const [chatId, chatEntry] of Object.entries(entry.chats)) {
+            delete chatEntry.override
+            if (!chatEntryHasFields(chatEntry)) delete entry.chats[chatId]
+          }
+          if (Object.keys(entry.chats).length === 0) delete entry.chats
+        }
         if (!botEntryHasFields(entry)) delete next.bots[botKey]
       }
       return next
     }
     case 'savePreset': {
       const name = action.name.trim()
-      if (!name || name.length > 32) throw new Error('预设名称长度需在 1–32 字符内。')
+      if (!name || name.length > 32 || FORBIDDEN_CONFIG_KEYS.has(name)) {
+        throw new Error('预设名称长度需在 1–32 字符内。')
+      }
       next.presets[name] = sanitizeSpec(action.spec)
       return next
     }
     case 'deletePreset': {
-      delete next.presets[action.name.trim()]
+      const name = action.name.trim()
+      if (isSafeConfigKey(name)) delete next.presets[name]
       return next
     }
     case 'wireBotSoul':
