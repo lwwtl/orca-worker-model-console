@@ -154,6 +154,12 @@ export type BotChatsResult = {
   error: string | null
 }
 
+/** 面板与状态栏用的简短模型展示名（零 Node 依赖，供 Worker 与浏览器面板共享）。 */
+export function shortModelLabel(spec: ModelSpec): string {
+  const model = spec.model || spec.agent
+  return model.replace(/^cc2\//, '').replace(/^magpie\//, '')
+}
+
 export type ConfiguredChatView = {
   chatId: string
   title: string | null

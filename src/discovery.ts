@@ -130,10 +130,19 @@ export async function discoverBots(): Promise<{ bots: RawDiscoveredBot[]; warnin
   }
 
   // Include any live Orca bot that wasn't matched to a local folder
+  const usedKeys = new Set(bots.map((b) => b.key))
   for (const [uuid, live] of liveByUuid.entries()) {
     if (matchedUuids.has(uuid)) continue
+    const safeNameKey =
+      isSafeConfigKey(live.name) &&
+      !live.name.includes('/') &&
+      !live.name.includes('\\') &&
+      !/\s/.test(live.name) &&
+      !usedKeys.has(live.name)
+    const key = safeNameKey ? live.name : uuid
+    usedKeys.add(key)
     bots.push({
-      key: live.name,
+      key,
       botUuid: uuid,
       name: live.name,
       botAgent: live.agent,
@@ -161,7 +170,7 @@ export function parseBotChatsPayload(rawChats: unknown): DiscoveredChat[] {
     const rec = item as Record<string, unknown>
     if (rec.closed === true) continue
     const rawId = typeof rec.id === 'string' ? rec.id.trim() : ''
-    if (!isSafeConfigKey(rawId) || /\s/.test(rawId) || seen.has(rawId)) continue
+    if (!isSafeConfigKey(rawId) || /\s/.test(rawId) || rawId.startsWith('$') || rawId.includes('${') || seen.has(rawId)) continue
     seen.add(rawId)
     const rawTitle = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim().slice(0, 160) : rawId
     chats.push({

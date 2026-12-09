@@ -295,7 +295,12 @@ export function createDict(locale: Locale) {
     chatEmpty: zh ? '暂无活跃聊天。' : 'No active chats found.',
     chatNoMatch: zh ? '没有匹配的聊天' : 'No matching chats',
     chatListCapHint: (shown: number, total: number) =>
-      zh ? `显示前 ${shown} / ${total} 个活跃聊天，输入关键词筛选` : `Showing ${shown} of ${total} active chats — type to filter`,
+      zh ? `显示前 ${shown} / ${total} 个聊天，输入关键词筛选` : `Showing ${shown} of ${total} chats — type to filter`,
+    chatErrorWithReason: (err: string | null) => {
+      if (err === 'missing_bot_uuid') return zh ? '该 Bot 缺少 Orca UUID，无法在线发现聊天（仍可管理已配规则）。' : 'Bot UUID missing; live chat discovery unavailable (configured rules still editable).'
+      if (err === 'bot_not_found') return zh ? '未在 Orca 在线列表找到该 Bot，仅展示本地已配置聊天。' : 'Bot not found in live Orca list; showing locally configured chats only.'
+      return zh ? `暂无法拉取在线聊天（${err || '不支持'}），仅展示已配置聊天。` : `Live chat discovery unavailable (${err || 'unsupported'}); showing configured chats.`
+    },
     chatHomeBadge: 'Home',
     chatConfiguredBadge: zh ? '已配规则' : 'Configured',
     chatClosedBadge: zh ? '已关闭/历史聊天' : 'Closed / Historical',

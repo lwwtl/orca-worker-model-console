@@ -475,14 +475,15 @@ button.tag:focus-visible { outline: 2px solid color-mix(in srgb, var(--acc) 60%,
 }
 .chat-card {
   padding: 7px 8px; border-radius: 8px; border: 1px solid var(--bd); background: var(--card);
-  display: flex; flex-direction: column; gap: 6px; min-width: 0;
+  display: flex; flex-direction: column; gap: 6px; min-width: 0; max-width: 100%;
 }
 .chat-card .chat-title { font-size: 12px; font-weight: 600; min-width: 0; }
 .chat-card .chat-edit-box {
   padding-top: 7px; border-top: 1px dashed color-mix(in srgb, var(--bd) 70%, transparent);
-  display: flex; flex-direction: column; gap: 7px;
+  display: flex; flex-direction: column; gap: 7px; min-width: 0;
 }
-.seg-ctl.xs button { height: 22px; font-size: 11px; padding: 0 3px; }
+.seg-ctl.xs { flex-wrap: wrap; }
+.seg-ctl.xs button { flex: 1 1 auto; min-width: 52px; height: 22px; font-size: 10.5px; padding: 0 5px; overflow: hidden; text-overflow: ellipsis; }
 
 /* ───────── 设置页卡片与条目 ───────── */
 .set-card, .int-card {

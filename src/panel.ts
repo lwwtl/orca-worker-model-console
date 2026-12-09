@@ -32,6 +32,7 @@ import {
   QUOTA_INTERVAL_OPTIONS,
   QUOTA_POOLS,
   quotaPoolIdForSpec,
+  shortModelLabel,
   type AccountProviderId,
   type ConfigAction,
   type ConfiguredChatView,
@@ -114,6 +115,7 @@ const ui = {
   botExpires: '',
   botNote: '',
   botChats: {} as Record<string, BotChatCache>,
+  botChatsSeq: {} as Record<string, number>,
   addingChatForBot: null as string | null,
   botChatQuery: '',
   editingChat: null as { botKey: string; chatId: string } | null,
@@ -246,7 +248,9 @@ function errorMessage(err: unknown): string {
 
 function acceptSnapshot(snap: DashboardSnapshot): void {
   ui.snap = snap
-  document.documentElement.lang = snap.locale === 'zh' ? 'zh-CN' : 'en'
+  if (typeof document !== 'undefined') {
+    document.documentElement.lang = snap.locale === 'zh' ? 'zh-CN' : 'en'
+  }
   if (!ui.seeded) seedDrafts(snap)
 }
 
@@ -269,7 +273,16 @@ async function call(run: () => Promise<DashboardSnapshot>, notice: string | null
 }
 
 async function loadState(refresh: boolean): Promise<void> {
-  if (refresh) ui.botChats = {}
+  const openChatBots = new Set<string>()
+  if (refresh) {
+    if (ui.picker?.target === 'chat' && ui.picker.botKey) openChatBots.add(ui.picker.botKey)
+    if (ui.addingChatForBot) openChatBots.add(ui.addingChatForBot)
+    if (ui.editingBot && ui.botChats[ui.editingBot]) openChatBots.add(ui.editingBot)
+    for (const [k, entry] of Object.entries(ui.botChats)) {
+      ui.botChats[k] = { ...entry, cachedAt: null }
+      ui.botChatsSeq[k] = (ui.botChatsSeq[k] ?? 0) + 1
+    }
+  }
   const ok = await call(() => orca.plugin.request(refresh ? 'state.refresh' : 'state.get'), null, refresh ? 'refreshing' : 'busy')
   if (!ok || !ui.snap) return
   if (!refresh && ui.snap.localePref === 'auto') {
@@ -282,6 +295,9 @@ async function loadState(refresh: boolean): Promise<void> {
     }
   }
   if (refresh) {
+    for (const botKey of openChatBots) {
+      loadBotChats(botKey, true)
+    }
     setNotice(dict().refreshedNotice(ui.snap.bots.length, ui.snap.agents.length))
     render()
   }
@@ -294,6 +310,8 @@ function loadBotChats(botKey: string, force = false): void {
     if (existing.loading) return
     if (existing.cachedAt && Date.now() - existing.cachedAt < BOT_CHATS_TTL_MS && !existing.error) return
   }
+  const seq = (ui.botChatsSeq[botKey] ?? 0) + 1
+  ui.botChatsSeq[botKey] = seq
   ui.botChats[botKey] = {
     loading: true,
     error: null,
@@ -305,6 +323,7 @@ function loadBotChats(botKey: string, force = false): void {
   void orca.plugin
     .request('bot.chats', { botKey, force })
     .then((res) => {
+      if (ui.botChatsSeq[botKey] !== seq) return
       ui.botChats[botKey] = {
         loading: false,
         error: res.error,
@@ -319,6 +338,7 @@ function loadBotChats(botKey: string, force = false): void {
       render()
     })
     .catch((err: unknown) => {
+      if (ui.botChatsSeq[botKey] !== seq) return
       ui.botChats[botKey] = {
         loading: false,
         error: errorMessage(err),
@@ -1029,9 +1049,12 @@ function buildChatChoiceList(
 
   const prioritized = [...merged].sort((a, b) => {
     if (a.home !== b.home) return Number(b.home) - Number(a.home)
-    if (a.configured !== b.configured) return Number(b.configured) - Number(a.configured)
     if (a.closed !== b.closed) return Number(a.closed) - Number(b.closed)
-    return 0
+    if (a.configured !== b.configured) return Number(b.configured) - Number(a.configured)
+    const ta = a.lastActivityAt ?? 0
+    const tb = b.lastActivityAt ?? 0
+    if (ta !== tb) return tb - ta
+    return a.title.localeCompare(b.title)
   })
   return {
     items: prioritized.slice(0, CHAT_LIST_LIMIT),
@@ -1057,19 +1080,17 @@ function renderChatSelector(opts: {
     <button type="button" class="ib sm ${cache?.loading ? 'spinning' : ''}" data-act="${refreshAct}" data-bot="${esc(botKey)}" title="${esc(d.refreshChats)}" aria-label="${esc(d.refreshChats)}"${attrs({ disabled: cache?.loading })}>${ICON.refresh}</button>
   </div>`
 
-  if (!cache || cache.loading) {
-    if (!cache?.chats.length) {
-      return `<div class="stack tight">${searchBar}<small class="xs">${esc(d.chatLoading)}</small></div>`
-    }
-  }
-  if (cache && !cache.loading && !cache.supported) {
-    return `<div class="stack tight">${searchBar}<small class="xs">${esc(d.chatUnsupported)}</small></div>`
-  }
-  if (cache && !cache.loading && cache.error) {
-    return `<div class="stack tight">${searchBar}<div class="row between wrap"><small class="xs" style="color:var(--bad-fg)">${esc(d.chatLoadFailed(cache.error))}</small>${button(d.retry, refreshAct, { cls: 'outline', data: { bot: botKey } })}</div></div>`
+  if (!cache || (cache.loading && !cache.chats.length && !(bot?.chats.length))) {
+    return `<div class="stack tight">${searchBar}<small class="xs">${esc(d.chatLoading)}</small></div>`
   }
 
-  const { items, totalActive, totalMatched } = buildChatChoiceList(bot, cache, query)
+  let statusNotice = ''
+  if (cache && !cache.loading && (!cache.supported || cache.error)) {
+    const errDetail = !cache.supported ? d.chatErrorWithReason(cache.error) : d.chatLoadFailed(cache.error ?? '')
+    statusNotice = `<div class="row between wrap"><small class="xs" style="color:${cache.supported ? 'var(--bad-fg)' : 'var(--warn-fg)'}">${esc(errDetail)}</small>${cache.supported ? button(d.retry, refreshAct, { cls: 'outline', data: { bot: botKey } }) : ''}</div>`
+  }
+
+  const { items, totalMatched } = buildChatChoiceList(bot, cache, query)
   const listHtml =
     items.length === 0
       ? `<small class="xs">${esc(query.trim() ? d.chatNoMatch : d.chatEmpty)}</small>`
@@ -1089,13 +1110,11 @@ function renderChatSelector(opts: {
           .join('')}</div>`
 
   const hintHtml =
-    totalActive > items.length && !query.trim()
-      ? `<span class="faint">${esc(d.chatListCapHint(items.length, totalActive))}</span>`
-      : query.trim() && totalMatched > items.length
-        ? `<span class="faint">${esc(d.searchMoreHint(items.length, totalMatched))}</span>`
-        : ''
+    totalMatched > items.length
+      ? `<span class="faint">${esc(query.trim() ? d.searchMoreHint(items.length, totalMatched) : d.chatListCapHint(items.length, totalMatched))}</span>`
+      : ''
 
-  return `<div class="stack tight">${searchBar}${listHtml}${hintHtml}</div>`
+  return `<div class="stack tight">${searchBar}${statusNotice}${listHtml}${hintHtml}</div>`
 }
 
 function pickerView(snap: DashboardSnapshot, picker: Picker, d: Dict): string {
@@ -1443,32 +1462,32 @@ function renderChatRuleCard(
   snap: DashboardSnapshot,
   d: Dict
 ): string {
-  const isNew = 'isNew' in chat && chat.isNew
+  const existing = 'isNew' in chat ? null : chat
   const chatId = chat.chatId
   const cache = ui.botChats[bot.key]
   const liveEntry = cache?.chats.find((c) => c.id === chatId)
   const cacheSettled = Boolean(cache && !cache.loading && !cache.error && cache.supported)
   const isHome = liveEntry?.home === true
-  const isClosed = !isNew && cacheSettled && !liveEntry
-  const title = liveEntry?.title || (!isNew ? chat.title : '') || chatId
+  const isClosed = Boolean(existing) && cacheSettled && !liveEntry
+  const title = liveEntry?.title || existing?.title || chatId
   const editingHere = ui.editingChat?.botKey === bot.key && ui.editingChat?.chatId === chatId
 
   const tags: string[] = []
   if (isHome) tags.push(`<span class="tag acc-pill">${esc(d.chatHomeBadge)}</span>`)
   if (isClosed) tags.push(`<span class="tag hot">${esc(d.chatClosedBadge)}</span>`)
-  if (!isNew) {
-    if (chat.chatWorktree) tags.push(`<span class="tag line">${ICON.branch}${esc(d.worktreeOption(chat.chatWorktree, true))}</span>`)
-    if (chat.chatKeepOpen !== null) tags.push(`<span class="tag line">${esc(chat.chatKeepOpen ? d.keepOpenOn : d.keepOpenAuto)}</span>`)
-    if (chat.chatSetup) tags.push(`<span class="tag line">${esc(`${d.setupShort}: ${d.setupOption(chat.chatSetup, true)}`)}</span>`)
-    if (chat.chatFallback) tags.push(`<span class="tag line">FB: ${esc(shortModelLabel(chat.chatFallback))}</span>`)
+  if (existing) {
+    if (existing.chatWorktree) tags.push(`<span class="tag line">${ICON.branch}${esc(d.worktreeOption(existing.chatWorktree, true))}</span>`)
+    if (existing.chatKeepOpen !== null) tags.push(`<span class="tag line">${esc(existing.chatKeepOpen ? d.keepOpenOn : d.keepOpenAuto)}</span>`)
+    if (existing.chatSetup) tags.push(`<span class="tag line">${esc(`${d.setupShort}: ${d.setupOption(existing.chatSetup, true)}`)}</span>`)
+    if (existing.chatFallback) tags.push(`<span class="tag line">FB: ${esc(shortModelLabel(existing.chatFallback))}</span>`)
   }
 
   let summaryLine = ''
   let shadowedLine = ''
-  if (!isNew) {
-    summaryLine = `${specSummary(chat.effective, snap.agents)} · ${d.sourceLabel(chat.source, chat.effective.expires, snap.today)}`
-    if (chat.defaultShadowed && chat.chatDefault) {
-      shadowedLine = `<div class="shadowed">${esc(d.chatShadowedDefaultHint(specSummary(chat.chatDefault, snap.agents)))}</div>`
+  if (existing) {
+    summaryLine = `${specSummary(existing.effective, snap.agents)} · ${d.sourceLabel(existing.source, existing.effective.expires, snap.today)}`
+    if (existing.defaultShadowed && existing.chatDefault) {
+      shadowedLine = `<div class="shadowed">${esc(d.chatShadowedDefaultHint(specSummary(existing.chatDefault, snap.agents)))}</div>`
     }
   } else {
     summaryLine = `${specSummary(bot.effective, snap.agents)} · ${d.sourceLabel(bot.source, bot.effective.expires, snap.today)}`
@@ -1476,18 +1495,18 @@ function renderChatRuleCard(
 
   let editBox = ''
   if (editingHere) {
-    const wtChoice = !isNew && chat.chatWorktree ? chat.chatWorktree : 'inherit'
-    const koChoice = !isNew && chat.chatKeepOpen !== null ? (chat.chatKeepOpen ? 'on' : 'off') : 'inherit'
-    const setupChoice = !isNew && chat.chatSetup ? chat.chatSetup : 'follow'
-    const effWt = isNew ? bot.worktree : chat.worktree
-    const effWtSrc = isNew ? bot.worktreeSource : chat.worktreeSource
-    const effKo = isNew ? bot.keepOpen : chat.keepOpen
-    const effKoSrc = isNew ? bot.keepOpenSource : chat.keepOpenSource
-    const effSt = isNew ? bot.setup : chat.setup
-    const effStSrc = isNew ? bot.setupSource : chat.setupSource
-    const effFb = isNew ? bot.fallback : chat.fallback
-    const effFbSrc = isNew ? bot.fallbackSource : chat.fallbackSource
-    const hasChatFb = !isNew && chat.chatFallback !== null
+    const wtChoice = existing?.chatWorktree ? existing.chatWorktree : 'inherit'
+    const koChoice = existing && existing.chatKeepOpen !== null ? (existing.chatKeepOpen ? 'on' : 'off') : 'inherit'
+    const setupChoice = existing?.chatSetup ? existing.chatSetup : 'follow'
+    const effWt = existing ? existing.worktree : bot.worktree
+    const effWtSrc = existing ? existing.worktreeSource : bot.worktreeSource
+    const effKo = existing ? existing.keepOpen : bot.keepOpen
+    const effKoSrc = existing ? existing.keepOpenSource : bot.keepOpenSource
+    const effSt = existing ? existing.setup : bot.setup
+    const effStSrc = existing ? existing.setupSource : bot.setupSource
+    const effFb = existing ? existing.fallback : bot.fallback
+    const effFbSrc = existing ? existing.fallbackSource : bot.fallbackSource
+    const hasChatFb = Boolean(existing && existing.chatFallback !== null)
 
     const fbBlock = ui.editingChatFallback
       ? `<div class="stack tight" style="border-top:1px dashed color-mix(in srgb, var(--bd) 70%, transparent);padding-top:6px">
@@ -1600,8 +1619,8 @@ function renderChatRuleCard(
       </div>
       <div class="row" style="flex:none">
         ${button(editingHere ? d.collapse : d.edit, 'chat-edit', { data: { bot: bot.key, chat: chatId }, disabled: ui.busy })}
-        ${!isNew && chat.chatOverrideActive ? button(d.chatClearOverrideBtn, 'chat-clear-override', { cls: 'warn', data: { bot: bot.key, chat: chatId }, disabled: ui.busy }) : ''}
-        ${!isNew ? button(d.chatClearAllBtn, 'chat-clear', { cls: 'danger', data: { bot: bot.key, chat: chatId }, disabled: ui.busy }) : ''}
+        ${existing?.chatOverrideActive ? button(d.chatClearOverrideBtn, 'chat-clear-override', { cls: 'warn', data: { bot: bot.key, chat: chatId }, disabled: ui.busy }) : ''}
+        ${existing ? button(d.chatClearAllBtn, 'chat-clear', { cls: 'danger', data: { bot: bot.key, chat: chatId }, disabled: ui.busy }) : ''}
       </div>
     </div>
     ${editBox}
@@ -2382,12 +2401,36 @@ function patchChildren(a: Node, b: Node): void {
   }
 }
 
-const app = document.getElementById('app') as HTMLElement
-const template = document.createElement('template')
+let app: HTMLElement | null = null
+let template: HTMLTemplateElement | null = null
 
 function render(): void {
+  if (!app || !template) return
   template.innerHTML = view()
   patchChildren(app, template.content)
+}
+
+/** 供单测在无 DOM 环境下验证完整面板 HTML 渲染路径（不绕过任何子组件）。 */
+export function renderPanelHtml(
+  snap: DashboardSnapshot,
+  opts: { editingBot?: string | null; editingChat?: { botKey: string; chatId: string } | null } = {}
+): string {
+  const savedSnap = ui.snap
+  const savedEditingBot = ui.editingBot
+  const savedEditingChat = ui.editingChat
+  const savedShowAll = ui.prefs.showAllBots
+  try {
+    ui.snap = snap
+    ui.editingBot = opts.editingBot ?? null
+    ui.editingChat = opts.editingChat ?? null
+    ui.prefs = { ...ui.prefs, showAllBots: true }
+    return view()
+  } finally {
+    ui.snap = savedSnap
+    ui.editingBot = savedEditingBot
+    ui.editingChat = savedEditingChat
+    ui.prefs = { ...ui.prefs, showAllBots: savedShowAll }
+  }
 }
 
 // ───────────────────────── 事件 ─────────────────────────
@@ -3141,62 +3184,73 @@ const changes: Record<string, (el: HTMLInputElement | HTMLSelectElement, snap: D
   'relay-key': (el) => (ui.relayKey = el.value)
 }
 
-app.addEventListener('click', (event) => {
-  const el = (event.target as Element).closest<HTMLElement>('[data-act]')
-  if (!el || (el as HTMLButtonElement).disabled) return
-  const handler = clicks[el.dataset.act ?? '']
-  if (!handler) throw new Error(`Unregistered action: ${el.dataset.act}`)
-  handler(el, ui.snap)
-  render()
-})
+async function initPanel(): Promise<void> {
+  const root = document.getElementById('app')
+  if (!root) return
+  app = root
+  template = document.createElement('template')
 
-function onField(event: Event): void {
-  const el = event.target as HTMLInputElement | HTMLSelectElement
-  const on = el.dataset?.on
-  if (!on) return
-  const isText = el instanceof HTMLInputElement && el.type !== 'checkbox' && el.type !== 'date'
-  if ((event.type === 'input') !== isText) return
-  const handler = changes[on]
-  if (!handler) throw new Error(`Unregistered input: ${on}`)
-  handler(el, ui.snap)
+  root.addEventListener('click', (event) => {
+    const el = (event.target as Element).closest<HTMLElement>('[data-act]')
+    if (!el || (el as HTMLButtonElement).disabled) return
+    const handler = clicks[el.dataset.act ?? '']
+    if (!handler) throw new Error(`Unregistered action: ${el.dataset.act}`)
+    handler(el, ui.snap)
+    render()
+  })
+
+  function onField(event: Event): void {
+    const el = event.target as HTMLInputElement | HTMLSelectElement
+    const on = el.dataset?.on
+    if (!on) return
+    const isText = el instanceof HTMLInputElement && el.type !== 'checkbox' && el.type !== 'date'
+    if ((event.type === 'input') !== isText) return
+    const handler = changes[on]
+    if (!handler) throw new Error(`Unregistered input: ${on}`)
+    handler(el, ui.snap)
+    render()
+  }
+  root.addEventListener('input', onField)
+  root.addEventListener('change', onField)
+  root.addEventListener('keydown', (event) => {
+    const el = event.target instanceof HTMLElement ? event.target : null
+    if (event.key === 'Escape' && ui.page === 'settings' && !(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) {
+      event.preventDefault()
+      clicks['close-settings'](root, ui.snap)
+      render()
+      return
+    }
+    if (event.key !== 'Enter' || !el) return
+    const on = el.dataset.on
+    if (on === 'new-group-name' && ui.newGroupName.trim()) {
+      event.preventDefault()
+      clicks['group-create'](el, ui.snap)
+      render()
+    } else if (on === 'quick-group-name' && ui.quickGroupName.trim()) {
+      event.preventDefault()
+      clicks['picker-create-group'](el, ui.snap)
+      render()
+    } else if (on === 'rename-group-draft' && ui.renamingGroupId && ui.renameGroupDraft.trim()) {
+      event.preventDefault()
+      const proxy = document.createElement('button')
+      proxy.dataset.group = ui.renamingGroupId
+      clicks['group-rename-save'](proxy, ui.snap)
+      render()
+    }
+  })
+
+  // ───────────────────────── 启动 ─────────────────────────
+
+  ui.prefs = parsePrefs(await orca.storage.get(PREFS_KEY))
+  applySkin()
   render()
+  orca.plugin.on('state.changed', (next) => {
+    acceptSnapshot(next)
+    render()
+  })
+  await loadState(false)
 }
-app.addEventListener('input', onField)
-app.addEventListener('change', onField)
-app.addEventListener('keydown', (event) => {
-  const el = event.target instanceof HTMLElement ? event.target : null
-  if (event.key === 'Escape' && ui.page === 'settings' && !(el instanceof HTMLInputElement || el instanceof HTMLSelectElement)) {
-    event.preventDefault()
-    clicks['close-settings'](app, ui.snap)
-    render()
-    return
-  }
-  if (event.key !== 'Enter' || !el) return
-  const on = el.dataset.on
-  if (on === 'new-group-name' && ui.newGroupName.trim()) {
-    event.preventDefault()
-    clicks['group-create'](el, ui.snap)
-    render()
-  } else if (on === 'quick-group-name' && ui.quickGroupName.trim()) {
-    event.preventDefault()
-    clicks['picker-create-group'](el, ui.snap)
-    render()
-  } else if (on === 'rename-group-draft' && ui.renamingGroupId && ui.renameGroupDraft.trim()) {
-    event.preventDefault()
-    const proxy = document.createElement('button')
-    proxy.dataset.group = ui.renamingGroupId
-    clicks['group-rename-save'](proxy, ui.snap)
-    render()
-  }
-})
 
-// ───────────────────────── 启动 ─────────────────────────
-
-ui.prefs = parsePrefs(await orca.storage.get(PREFS_KEY))
-applySkin()
-render()
-orca.plugin.on('state.changed', (next) => {
-  acceptSnapshot(next)
-  render()
-})
-await loadState(false)
+if (typeof document !== 'undefined' && typeof orca !== 'undefined') {
+  void initPanel()
+}

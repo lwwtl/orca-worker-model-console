@@ -56,7 +56,7 @@
   6. 单 Bot 专属默认
   7. 全局默认
   - `fallback` 与派发策略（`--worktree`、`--keep-open`、`--setup`）统一按 `聊天 → Bot → 全局` 三层继承。
-  - **引擎差异感知（MCP + CLI 混合双轨）**：Antigravity 与 Claude Bot 会自动向 MCP 进程注入 `ORCA_AGENT_SESSION_ID`，调用 `resolve_worker_model` 即可无感识别当前聊天；**Codex** 仅向 Shell 子进程注入该变量而不透传给 MCP，因此 Codex Bot 优先使用 CLI `$(worker-model flags --bot <key> --with-dispatch)`（若 MCP 调用未传 `chat`、环境无 `ORCA_AGENT_SESSION_ID` 且目标 Bot 存在聊天级规则，MCP 会返回 `chatContextMissing: true` 与明确告警，绝不静默出错）。
+  - **引擎差异感知（MCP + CLI 混合双轨）**：Antigravity 与 Claude Bot 会自动向 MCP 进程注入 `ORCA_AGENT_SESSION_ID`，调用 `resolve_worker_model` 即可无感识别当前聊天；**Codex** 仅向 Shell 子进程注入该变量而不透传给 MCP，因此 Codex Bot 优先使用 CLI `$(worker-model flags --bot <key> --with-dispatch)`（若 MCP 调用未传 `chat`、环境无 `ORCA_AGENT_SESSION_ID` 且目标 Bot 存在聊天级规则，MCP 会返回 `requiresChat: true`、`chatContextMissing: true` 并将 `startFlags`/`reuseFlags`/`flags` 置为 `null`，同时将无聊天上下文参数放入 `chatlessStartFlags`/`chatlessReuseFlags` 并附明确告警，绝不静默出错；传参请用 `chat: "current"` 或已展开的真实聊天 ID，严禁传入未展开的 `$ORCA_AGENT_SESSION_ID`）。
 - **内置零依赖 MCP Server（`worker-model`）**：通过 `contributes.mcpServers` 自动注册到 Orca `Settings → MCP servers → From plugins`，插件激活或升级时自动同步 `~/.orca/worker-model/mcp.mjs`，跨 macOS / Linux / Windows 免手工部署。
 - **一站式接入中心（设置 → 接入）**：
   - **Bot `SOUL.md` 托管规则**：写入带版本标记的注释区块，支持预览、一键批量升级/接入全部在线 Bot 与无损移除；
@@ -93,7 +93,7 @@ orca plugin install lwwtl/orca-worker-model-console
 
 | 工具名 | 说明 |
 | --- | --- |
-| `resolve_worker_model` | 按 Bot / 聊天解析当前生效的 `--agent / --model / --effort` 参数及回退模型（缺省自动读取 `ORCA_AGENT_SESSION_ID`；若无环境变量且 Bot 配有聊天规则，返回 `chatContextMissing: true` 告警；新任务始终从主模型起跑，`fallback: true` 仅限当前任务失败后的单次重试）。 |
+| `resolve_worker_model` | 按 Bot / 聊天解析当前生效的 `--agent / --model / --effort` 参数及回退模型（缺省自动读取 `ORCA_AGENT_SESSION_ID`；若无环境变量且 Bot 配有聊天规则，返回 `requiresChat: true`、`chatContextMissing: true` 与 `startFlags: null` 告警；严禁传未展开 `$VAR`；新任务始终从主模型起跑，`fallback: true` 仅限当前任务失败后的单次重试）。 |
 | `get_worker_model_status` | 查看全局生效状态、默认/回退配置、覆盖状态、预设、各 Bot 及各聊天规则解析结果。 |
 | `set_worker_model` | 切换全局、单 Bot 或单聊天（`chat: "<id>"` 或 `"current"`）模型（支持 `today` / `date` / `locked` / `default` 或预设别名）及派发策略。 |
 | `clear_worker_model_override` | 清除全局覆盖、单 Bot 或单聊天覆盖（可选清除对应默认）或恢复全部默认。 |

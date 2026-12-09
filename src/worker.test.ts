@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import {
   applyConfigAction,
+  assertSafeChatId,
   buildInitialConfig,
   DEFAULT_CONFIG,
   formatFlags,
@@ -18,7 +19,7 @@ import {
   resolveWorktree
 } from './config.ts'
 import { extractStderrSummary, resolveAgyBin, resolveOrcaBin } from './cli-exec.ts'
-import { discoverBotChats, parseBotChatsPayload } from './discovery.ts'
+import { discoverBotChats, discoverBots, parseBotChatsPayload } from './discovery.ts'
 import {
   buildBotSoulBlock,
   inspectBotSoulFile,
@@ -41,6 +42,7 @@ import {
   poolRemainingPercent
 } from './protocol.ts'
 import { isCodexRateLimitFetching, parseAgyUsage, parseCodexRateLimits, parseManagedAccounts, parseRelayUsage } from './quota.ts'
+import { renderPanelHtml } from './panel.ts'
 import {
   addGroupItem,
   createModelGroup,
@@ -1338,8 +1340,8 @@ test('MCP and CLI chat awareness, ORCA_AGENT_SESSION_ID auto-detection, and chat
     assert.equal(resolveEnvRes.keepOpenSource, 'chat')
     assert.equal(resolveEnvRes.startFlags, '--agent codex --model gpt-6.2-sol --effort high --worktree new-top-level --keep-open')
 
-    // 2. Without ORCA_AGENT_SESSION_ID (Codex/shared MCP) and without explicit chat -> MUST warn chatContextMissing: true
-    const cleanEnv = { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    // 2. Without ORCA_AGENT_SESSION_ID (Codex/shared MCP) and without explicit chat -> MUST warn chatContextMissing: true and nullify flags
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
     delete cleanEnv.ORCA_AGENT_SESSION_ID
 
     const noEnvMcp = execFileSync('node', [syncedMcp, '--mcp'], {
@@ -1363,14 +1365,31 @@ test('MCP and CLI chat awareness, ORCA_AGENT_SESSION_ID auto-detection, and chat
       chatId: string | null
       chatSource: string
       chatContextMissing: boolean
+      requiresChat: boolean
+      flags: string | null
+      startFlags: string | null
+      reuseFlags: string | null
+      dispatchFlags: string | null
+      chatlessFlags: string
+      chatlessStartFlags: string
+      chatlessReuseFlags: string
       warning: string | null
       recommendedCli: string
     }
     assert.equal(missingJson.chatId, null)
     assert.equal(missingJson.chatSource, 'none')
     assert.equal(missingJson.chatContextMissing, true)
+    assert.equal(missingJson.requiresChat, true)
+    assert.equal(missingJson.flags, null)
+    assert.equal(missingJson.startFlags, null)
+    assert.equal(missingJson.reuseFlags, null)
+    assert.equal(missingJson.dispatchFlags, null)
+    assert.ok(missingJson.chatlessStartFlags.includes('--agent '))
+    assert.ok(missingJson.chatlessReuseFlags.includes('--agent '))
+    assert.ok(missingJson.recommendedCli.includes('worker-model flags --bot bot-1 --with-dispatch'))
     assert.ok(missingJson.warning?.includes('$(worker-model flags --bot bot-1 --with-dispatch)'))
-    assert.ok(missingJson.warning?.includes('$ORCA_AGENT_SESSION_ID'))
+    assert.ok(missingJson.warning?.includes('ORCA_AGENT_SESSION_ID'))
+    assert.equal(missingJson.warning?.includes('"$ORCA_AGENT_SESSION_ID"'), false)
     assert.ok((missingResp?.content?.length ?? 0) >= 2 && missingResp?.content?.[1]?.text.includes('ORCA_AGENT_SESSION_ID'))
 
     // Passing explicit chat arg works even without env
@@ -1582,6 +1601,258 @@ test('discoverBotChats strips large payloads, uses botUuid, caches for 30s, and 
     } finally {
       if (savedCli === undefined) delete process.env.ORCA_CLI_COMMAND
       else process.env.ORCA_CLI_COMMAND = savedCli
+    }
+  })
+})
+
+test('MCP & CLI 拒绝显式 chat 缺 Bot、空 chat 写入、$VAR 字面量及冲突/未知参数', async () => {
+  assert.throws(() => assertSafeChatId('$ORCA_AGENT_SESSION_ID'), /无效的聊天 ID/)
+  assert.throws(() => assertSafeChatId('${CHAT_ID}'), /无效的聊天 ID/)
+
+  await withIsolatedEnv(async ({ home, orcaHome, configPath }) => {
+    mkdirSync(join(orcaHome, 'bots', 'bot-1'), { recursive: true })
+    writeFileSync(
+      configPath,
+      JSON.stringify({
+        version: 1,
+        default: { agent: 'codex', model: 'gpt-6.2-sol' },
+        bots: {
+          'bot-1': { name: 'Bot One', default: { agent: 'claude', model: 'claude-sonnet-4-5' } },
+          'bot prod': {
+            name: 'Bot Prod',
+            chats: { 'chat-prod': { default: { agent: 'codex', model: 'gpt-6.2-sol' } } }
+          }
+        }
+      }),
+      'utf8'
+    )
+    const syncedMcp = join(orcaHome, 'worker-model', 'mcp.mjs')
+    mkdirSync(dirname(syncedMcp), { recursive: true })
+    writeFileSync(syncedMcp, readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'mcp.mjs'), 'utf8'), 'utf8')
+
+    const cleanEnv: NodeJS.ProcessEnv = { ...process.env, ORCA_HOME: orcaHome, ORCA_WORKER_MODEL_CONFIG: configPath }
+    delete cleanEnv.ORCA_AGENT_SESSION_ID
+
+    const mcpResps = execFileSync('node', [syncedMcp, '--mcp'], {
+      cwd: home,
+      input: `${[
+        { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 't', version: '1' } } },
+        { jsonrpc: '2.0', id: 2, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { chat: 'chat-x' } } },
+        { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'unknown-bot', chat: 'chat-x' } } },
+        { jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'get_worker_model_status', arguments: { chat: 'chat-x' } } },
+        { jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'set_worker_model', arguments: { bot: 'bot-1', chat: '', agent: 'codex' } } },
+        { jsonrpc: '2.0', id: 6, method: 'tools/call', params: { name: 'set_worker_model', arguments: { bot: 'bot-1', chat: '   ', agent: 'codex' } } },
+        { jsonrpc: '2.0', id: 7, method: 'tools/call', params: { name: 'clear_worker_model_override', arguments: { bot: 'bot-1', chat: '' } } },
+        { jsonrpc: '2.0', id: 8, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot-1', chat: '$ORCA_AGENT_SESSION_ID' } } },
+        { jsonrpc: '2.0', id: 9, method: 'tools/call', params: { name: 'set_worker_model', arguments: { bot: 'bot-1', model: 'gpt-6.2-sol', worktree: 'auto' } } },
+        { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'clear_worker_model_override', arguments: { all: true, bot: 'bot-1' } } },
+        { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'resolve_worker_model', arguments: { bot: 'bot prod' } } }
+      ]
+        .map((r) => JSON.stringify(r))
+        .join('\n')}\n`,
+      encoding: 'utf8',
+      env: cleanEnv
+    })
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { id: number; result?: { isError?: boolean; content?: Array<{ text: string }> } })
+
+    for (const id of [2, 3, 4, 5, 6, 7, 8, 9, 10]) {
+      const resp = mcpResps.find((r) => r.id === id)
+      assert.equal(resp?.result?.isError, true, `expected MCP call id=${id} to return isError: true`)
+    }
+    const shellQuoteResp = JSON.parse(mcpResps.find((r) => r.id === 11)?.result?.content?.[0]?.text ?? '{}') as {
+      recommendedCli: string
+    }
+    assert.equal(shellQuoteResp.recommendedCli, "$(worker-model flags --bot 'bot prod' --with-dispatch)")
+
+    // Ensure disk config remained completely untouched by failed write calls
+    const persisted = JSON.parse(readFileSync(configPath, 'utf8')) as {
+      bots: Record<string, { default?: { agent: string } }>
+    }
+    assert.equal(persisted.bots['bot-1'].default?.agent, 'claude')
+
+    // CLI error cases must exit non-zero
+    for (const cliArgs of [
+      ['flags', '--chat', 'chat-x'],
+      ['flags', '--current-chat'],
+      ['flags', '--bot', 'unknown-bot', '--chat', 'chat-x'],
+      ['flags', '--bot', 'bot-1', '--chat', 'c1', '--current-chat'],
+      ['flags', '--bot', 'bot-1', '--unknown-flag'],
+      ['show', '--bot', 'bot-1', '--chat', '$ORCA_AGENT_SESSION_ID'],
+      ['reset', '--all', '--bot', 'bot-1']
+    ]) {
+      assert.throws(
+        () =>
+          execFileSync('node', [syncedMcp, ...cliArgs], {
+            cwd: home,
+            encoding: 'utf8',
+            env: { ...cleanEnv, ORCA_AGENT_SESSION_ID: 'chat-env' },
+            stdio: ['ignore', 'pipe', 'pipe']
+          }),
+        (err) => err instanceof Error
+      )
+    }
+  })
+})
+
+test('TS config.ts 与 MJS mcp.mjs 的 normalizeConfig 和 resolveEffective 结果完全一致', async () => {
+  await withIsolatedEnv(async ({ configPath }) => {
+    const pastDate = '2020-01-01'
+    const futureDate = '2099-01-01'
+    const today = '2026-06-01'
+    const dirtyConfig = {
+      version: 99,
+      updatedAt: '2026-01-01T00:00:00.000Z',
+      default: { agent: 'codex', model: 'gpt-6.2-sol', effort: 'high' },
+      fallback: { agent: 'claude', model: 'claude-sonnet-4-5' },
+      override: { agent: 'claude', model: 'expired-global', expires: pastDate },
+      worktree: 'invalid-policy',
+      keepOpen: 'yes',
+      setup: 'bogus',
+      presets: {
+        __proto__: { label: 'Evil', agent: 'codex' },
+        'bad preset': { label: 'Bad', agent: 'codex' },
+        valid: { label: '  Fast  ', agent: 'antigravity', model: 'gemini-3-flash', effort: 'low' },
+        emptyAgent: { label: 'NoAgent', agent: '' }
+      },
+      bots: {
+        emptyBot: {
+          name: 'Should Drop',
+          override: { agent: 'codex', model: 'expired-bot', expires: pastDate },
+          chats: {
+            titleOnly: { title: 'Only Title', updatedAt: '2026-01-01T00:00:00.000Z' }
+          }
+        },
+        '$UNSAFE_BOT': { default: { agent: 'codex' } },
+        'bot-valid': {
+          name: 'Valid Bot',
+          default: { agent: 'claude', model: 'claude-sonnet-4-5' },
+          worktree: 'auto',
+          keepOpen: true,
+          chats: {
+            '$ORCA_AGENT_SESSION_ID': { default: { agent: 'codex' } },
+            titleOnlyChat: { title: 'Stale', updatedAt: '2026-01-01T00:00:00.000Z' },
+            'chat-expired': {
+              title: 'Expired Chat',
+              override: { agent: 'codex', model: 'expired-chat', expires: pastDate }
+            },
+            'chat-active': {
+              title: 'Active Chat',
+              override: { agent: 'antigravity', model: 'gemini-4-neon', effort: 'high', expires: futureDate, note: '  test  ' },
+              default: { agent: 'codex', model: 'gpt-6.2-sol' },
+              fallback: { agent: 'claude', model: 'claude-opus-4-6' },
+              worktree: 'new-top-level',
+              keepOpen: false,
+              setup: 'skip'
+            }
+          }
+        }
+      }
+    }
+
+    writeFileSync(configPath, JSON.stringify(dirtyConfig), 'utf8')
+    const tsNorm = normalizeConfig(dirtyConfig)
+
+    const savedNoAuto = process.env.ORCA_WORKER_MODEL_MCP_NO_AUTOSTART
+    process.env.ORCA_WORKER_MODEL_MCP_NO_AUTOSTART = '1'
+    try {
+      // @ts-ignore - runtime ESM module without .d.ts
+      const mcpMod = (await import('./mcp.mjs')) as {
+        loadConfig: () => unknown
+        resolveEffective: (cfg: unknown, botId?: string | null, fallback?: boolean, today?: string, chatId?: string | null) => { spec: unknown; source: string }
+      }
+      const mjsNorm = mcpMod.loadConfig()
+      assert.deepEqual(mjsNorm, tsNorm)
+
+      for (const scope of [
+        { botId: undefined, chatId: undefined },
+        { botId: 'bot-valid', chatId: undefined },
+        { botId: 'bot-valid', chatId: 'chat-expired' },
+        { botId: 'bot-valid', chatId: 'chat-active' }
+      ]) {
+        const tsRes = resolveEffective(tsNorm, { botKey: scope.botId, chatId: scope.chatId, today })
+        const mjsRes = mcpMod.resolveEffective(mjsNorm, scope.botId, false, today, scope.chatId)
+        assert.deepEqual(mjsRes.spec, tsRes.spec)
+        assert.equal(mjsRes.source, tsRes.source)
+
+        const tsFb = resolveFallback(tsNorm, scope.botId, scope.chatId)
+        const mjsFb = mcpMod.resolveEffective(mjsNorm, scope.botId, true, today, scope.chatId)
+        assert.deepEqual(mjsFb.spec, tsFb.spec)
+        assert.equal(mjsFb.source, `${tsFb.source}.fallback`)
+      }
+    } finally {
+      if (savedNoAuto === undefined) delete process.env.ORCA_WORKER_MODEL_MCP_NO_AUTOSTART
+      else process.env.ORCA_WORKER_MODEL_MCP_NO_AUTOSTART = savedNoAuto
+    }
+  })
+})
+
+test('含 chatFallback 快照的面板渲染不崩溃，仅在线不安全名称 Bot 自动回退 UUID', async () => {
+  await withIsolatedEnv(async ({ home, orcaHome }) => {
+    const mockOrca = join(home, 'mock-orca-safe-key.mjs')
+    writeFileSync(
+      mockOrca,
+      [
+        '#!/usr/bin/env node',
+        "const args = process.argv.slice(2)",
+        "if (args[0] === 'bot' && args[1] === 'list') {",
+        "  process.stdout.write(JSON.stringify({ ok: true, result: { bots: [{ id: 'uuid-online-safe', name: 'Online / Unsafe Name', agent: 'codex', paused: false, chats: { count: 1 } }] } }))",
+        "} else if (args[0] === 'agent' && args[1] === 'installed') {",
+        "  process.stdout.write(JSON.stringify({ ok: true, result: { agents: [] } }))",
+        '} else { process.stdout.write(JSON.stringify({ ok: true, result: {} })) }'
+      ].join('\n'),
+      'utf8'
+    )
+    chmodSync(mockOrca, 0o755)
+
+    const savedCli = process.env.ORCA_CLI_COMMAND
+    const savedOffline = process.env.ORCA_WORKER_MODEL_OFFLINE
+    process.env.ORCA_CLI_COMMAND = mockOrca
+    process.env.ORCA_WORKER_MODEL_OFFLINE = '0'
+    try {
+      const discovered = await discoverBots()
+      assert.equal(discovered.bots.length, 1)
+      assert.equal(discovered.bots[0].key, 'uuid-online-safe')
+    } finally {
+      if (savedOffline === undefined) delete process.env.ORCA_WORKER_MODEL_OFFLINE
+      else process.env.ORCA_WORKER_MODEL_OFFLINE = savedOffline
+      if (savedCli === undefined) delete process.env.ORCA_CLI_COMMAND
+      else process.env.ORCA_CLI_COMMAND = savedCli
+    }
+
+    {
+      const botDir = join(orcaHome, 'bots', 'bot-render')
+      mkdirSync(botDir, { recursive: true })
+      writeFileSync(join(botDir, 'bot.json'), JSON.stringify({ id: 'uuid-render-1', name: 'Render Bot', agent: 'codex' }))
+
+      const host = mockHost()
+      const worker = await mountWorker(main, { host })
+      try {
+        await worker.request('config.apply', {
+          type: 'setChatDefault',
+          botKey: 'bot-render',
+          chatId: 'chat-ui-1',
+          title: 'UI Test Chat',
+          spec: { agent: 'codex', model: 'gpt-6.2-sol' }
+        })
+        const snap = await worker.request('config.apply', {
+          type: 'setChatFallback',
+          botKey: 'bot-render',
+          chatId: 'chat-ui-1',
+          spec: { agent: 'claude', model: 'claude-opus-4-6' }
+        })
+        assert.equal(snap.chatRuleCount, 1)
+
+        const html = renderPanelHtml(snap, {
+          editingBot: 'bot-render',
+          editingChat: { botKey: 'bot-render', chatId: 'chat-ui-1' }
+        })
+        assert.ok(html.includes('UI Test Chat'))
+        assert.ok(html.includes('FB: claude-opus-4-6'))
+      } finally {
+        await worker.deactivate()
+      }
     }
   })
 })

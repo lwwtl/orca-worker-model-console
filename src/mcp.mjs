@@ -52,7 +52,15 @@ function isSafeConfigKey(raw) {
 function assertSafeChatId(raw) {
   if (typeof raw !== 'string') throw new Error('Invalid chat id.')
   const trimmed = raw.trim()
-  if (!trimmed || raw !== trimmed || /\s/.test(raw) || /[\u0000-\u001f\u007f]/.test(raw) || FORBIDDEN_KEYS.has(trimmed)) {
+  if (
+    !trimmed ||
+    raw !== trimmed ||
+    /\s/.test(raw) ||
+    /[\u0000-\u001f\u007f]/.test(raw) ||
+    FORBIDDEN_KEYS.has(trimmed) ||
+    trimmed.startsWith('$') ||
+    trimmed.includes('${')
+  ) {
     throw new Error(`Invalid chat id [${String(raw)}].`)
   }
   return trimmed
@@ -138,12 +146,23 @@ function chatHasEffectiveRules(entry, today = todayIso()) {
   )
 }
 
+function countConfiguredChatRules(cfg, botId) {
+  const botCfg = getSafeBotEntry(cfg, botId)
+  if (!botCfg?.chats || typeof botCfg.chats !== 'object') return 0
+  let count = 0
+  for (const [cid, entry] of Object.entries(botCfg.chats)) {
+    if (!isSafeConfigKey(cid) || /\s/.test(cid) || cid.startsWith('$') || cid.includes('${')) continue
+    if (chatEntryHasFields(entry)) count += 1
+  }
+  return count
+}
+
 function countEffectiveChatRules(cfg, botId, today = todayIso()) {
   const botCfg = getSafeBotEntry(cfg, botId)
   if (!botCfg?.chats || typeof botCfg.chats !== 'object') return 0
   let count = 0
   for (const [cid, entry] of Object.entries(botCfg.chats)) {
-    if (!isSafeConfigKey(cid) || /\s/.test(cid)) continue
+    if (!isSafeConfigKey(cid) || /\s/.test(cid) || cid.startsWith('$') || cid.includes('${')) continue
     if (chatHasEffectiveRules(entry, today)) count += 1
   }
   return count
@@ -192,22 +211,108 @@ function sanitizeOverride(raw) {
   return out
 }
 
+function normalizeScopeFields(entry) {
+  const normalized = {}
+  if (entry.default && typeof entry.default === 'object') {
+    try {
+      normalized.default = sanitizeSpec(entry.default)
+    } catch {
+      // ignore malformed entry
+    }
+  }
+  const ov = sanitizeOverride(entry.override)
+  if (ov) normalized.override = ov
+  if (entry.fallback && typeof entry.fallback === 'object') {
+    try {
+      normalized.fallback = sanitizeSpec(entry.fallback)
+    } catch {
+      // ignore malformed entry
+    }
+  }
+  const wt = parseWorktreePolicy(entry.worktree)
+  if (wt) normalized.worktree = wt
+  if (typeof entry.keepOpen === 'boolean') normalized.keepOpen = entry.keepOpen
+  const st = parseSetupPolicy(entry.setup)
+  if (st) normalized.setup = st
+  return normalized
+}
+
+export function normalizeConfig(raw, seed = structuredClone(FALLBACK_DEFAULT_CONFIG)) {
+  if (!raw || typeof raw !== 'object') return structuredClone(seed)
+  const out = {
+    version: typeof raw.version === 'number' ? raw.version : 1,
+    default: safeSpec(raw.default, seed.default),
+    fallback: safeSpec(raw.fallback, seed.fallback),
+    override: sanitizeOverride(raw.override),
+    worktree: parseWorktreePolicy(raw.worktree) ?? seed.worktree ?? 'auto',
+    keepOpen: typeof raw.keepOpen === 'boolean' ? raw.keepOpen : (seed.keepOpen ?? false),
+    setup: parseSetupPolicy(raw.setup) ?? seed.setup ?? 'inherit',
+    bots: {},
+    presets: {}
+  }
+
+  if (raw.bots && typeof raw.bots === 'object') {
+    for (const [key, val] of Object.entries(raw.bots)) {
+      const botKey = key.trim()
+      if (!isSafeConfigKey(botKey) || !val || typeof val !== 'object') continue
+      const normalized = normalizeScopeFields(val)
+
+      if (val.chats && typeof val.chats === 'object') {
+        const chats = {}
+        for (const [rawChatId, chatVal] of Object.entries(val.chats)) {
+          if (
+            !isSafeConfigKey(rawChatId) ||
+            /\s/.test(rawChatId) ||
+            rawChatId.startsWith('$') ||
+            rawChatId.includes('${') ||
+            !chatVal ||
+            typeof chatVal !== 'object'
+          ) {
+            continue
+          }
+          const normalizedChat = normalizeScopeFields(chatVal)
+          if (!chatEntryHasFields(normalizedChat)) continue
+          if (typeof chatVal.title === 'string' && chatVal.title.trim()) {
+            normalizedChat.title = chatVal.title.trim().slice(0, 160)
+          }
+          if (typeof chatVal.updatedAt === 'string' && chatVal.updatedAt.trim()) {
+            normalizedChat.updatedAt = chatVal.updatedAt.trim().slice(0, 40)
+          }
+          chats[rawChatId] = normalizedChat
+        }
+        if (Object.keys(chats).length > 0) {
+          normalized.chats = chats
+        }
+      }
+
+      if (botEntryHasFields(normalized)) {
+        out.bots[botKey] = normalized
+      }
+    }
+  }
+
+  if (raw.presets && typeof raw.presets === 'object') {
+    for (const [name, val] of Object.entries(raw.presets)) {
+      const presetName = name.trim()
+      if (!isSafeConfigKey(presetName) || !val || typeof val !== 'object') continue
+      try {
+        out.presets[presetName] = sanitizeSpec(val)
+      } catch {
+        // ignore malformed preset
+      }
+    }
+  } else {
+    out.presets = { ...(seed.presets || {}) }
+  }
+
+  return out
+}
+
 export function loadConfig(configPath = getConfigPath()) {
   if (!existsSync(configPath)) return structuredClone(FALLBACK_DEFAULT_CONFIG)
   try {
     const parsed = JSON.parse(readFileSync(configPath, 'utf8'))
-    if (!parsed || typeof parsed !== 'object') return structuredClone(FALLBACK_DEFAULT_CONFIG)
-    return {
-      version: typeof parsed.version === 'number' ? parsed.version : 1,
-      default: safeSpec(parsed.default, FALLBACK_DEFAULT_CONFIG.default),
-      fallback: safeSpec(parsed.fallback, FALLBACK_DEFAULT_CONFIG.fallback),
-      override: sanitizeOverride(parsed.override),
-      worktree: parseWorktreePolicy(parsed.worktree) ?? 'auto',
-      keepOpen: typeof parsed.keepOpen === 'boolean' ? parsed.keepOpen : false,
-      setup: parseSetupPolicy(parsed.setup) ?? 'inherit',
-      bots: parsed.bots && typeof parsed.bots === 'object' ? parsed.bots : {},
-      presets: parsed.presets && typeof parsed.presets === 'object' ? parsed.presets : {}
-    }
+    return normalizeConfig(parsed, structuredClone(FALLBACK_DEFAULT_CONFIG))
   } catch {
     return structuredClone(FALLBACK_DEFAULT_CONFIG)
   }
@@ -317,11 +422,25 @@ export function resolveBotId(raw) {
   return trimmed
 }
 
+function isKnownBot(cfg, botId) {
+  if (!botId || !isSafeConfigKey(botId)) return false
+  const botsRoot = join(getOrcaHome(), 'bots')
+  if (isSafeBotSegment(botId) && existsSync(join(botsRoot, botId))) return true
+  if (discoverLocalBots().some((b) => b.id === botId)) return true
+  if (getSafeBotEntry(cfg, botId)) return true
+  return false
+}
+
 export function resolveChatContext(rawChatArg, opts = {}) {
   const requireForCurrent = opts.requireForCurrent === true
-  if (rawChatArg !== undefined && rawChatArg !== null && rawChatArg !== '') {
+  const rejectEmpty = opts.rejectEmpty === true
+  if (rawChatArg !== undefined && rawChatArg !== null) {
     if (typeof rawChatArg !== 'string') throw new Error('Invalid chat id.')
-    if (rawChatArg === 'current') {
+    if (rawChatArg === '') {
+      if (rejectEmpty) {
+        throw new Error('chat cannot be empty; omit `chat` to target bot/global, or pass a chat ID or "current".')
+      }
+    } else if (rawChatArg === 'current') {
       const envChat = process.env.ORCA_AGENT_SESSION_ID?.trim() || ''
       if (!envChat) {
         if (requireForCurrent) {
@@ -329,25 +448,26 @@ export function resolveChatContext(rawChatArg, opts = {}) {
             'chat="current" requires ORCA_AGENT_SESSION_ID in the process environment; pass an explicit chatId or run via CLI ($(worker-model ... --current-chat)).'
           )
         }
-        return { chatId: null, chatSource: 'none' }
+        return { chatId: null, chatSource: 'none', explicitChat: true }
       }
-      return { chatId: assertSafeChatId(envChat), chatSource: 'env' }
+      return { chatId: assertSafeChatId(envChat), chatSource: 'env', explicitChat: true }
+    } else {
+      return { chatId: assertSafeChatId(rawChatArg), chatSource: 'arg', explicitChat: true }
     }
-    return { chatId: assertSafeChatId(rawChatArg), chatSource: 'arg' }
   }
   const envRaw = process.env.ORCA_AGENT_SESSION_ID
   if (typeof envRaw === 'string' && envRaw.trim()) {
-    return { chatId: assertSafeChatId(envRaw.trim()), chatSource: 'env' }
+    return { chatId: assertSafeChatId(envRaw.trim()), chatSource: 'env', explicitChat: false }
   }
-  return { chatId: null, chatSource: 'none' }
+  return { chatId: null, chatSource: 'none', explicitChat: false }
 }
 
-function buildChatContextMissingWarning(botId, configuredChatCount) {
-  const cliCmd = `$(worker-model flags --bot ${botId} --with-dispatch)`
+function buildChatContextMissingWarning(botId, effectiveChatCount) {
+  const cliCmd = `$(worker-model flags --bot ${shellQuote(botId)} --with-dispatch)`
   return (
-    `WARNING: Bot "${botId}" has ${configuredChatCount} chat-specific rule(s), but no chat ID was provided and ORCA_AGENT_SESSION_ID is absent in the MCP environment (expected under Codex or shared MCP servers). ` +
-    `Do NOT silently rely on Bot/global fallback — run CLI \`${cliCmd}\` in the chat shell or pass \`chat: "$ORCA_AGENT_SESSION_ID"\` explicitly. ` +
-    `警告：Bot "${botId}" 存在 ${configuredChatCount} 条聊天独立规则，但未传 chat 且当前 MCP 环境缺少 ORCA_AGENT_SESSION_ID（Codex 或共享 MCP 进程常见）。请勿静默回落，请改用 CLI \`${cliCmd}\` 或显式传入 \`chat: "$ORCA_AGENT_SESSION_ID"\`。`
+    `WARNING: Bot "${botId}" has ${effectiveChatCount} active chat-specific rule(s), but no chat ID was provided and ORCA_AGENT_SESSION_ID is absent in the MCP environment (expected under Codex or shared MCP servers). ` +
+    `startFlags/reuseFlags/flags are null to prevent silent fallback. Run CLI \`${cliCmd}\` in the chat shell, or pass \`chat: "current"\` (when MCP inherits ORCA_AGENT_SESSION_ID) or the expanded actual chat ID. ` +
+    `警告：Bot "${botId}" 存在 ${effectiveChatCount} 条生效中的聊天独立规则，但未传 chat 且当前 MCP 环境缺少 ORCA_AGENT_SESSION_ID（Codex 或共享 MCP 进程常见）。已置空 startFlags/reuseFlags/flags 以防静默回落；请改用 CLI \`${cliCmd}\`，或显式传入展开后的真实 chat ID（仅当 MCP 进程继承环境变量时可传 \`chat: "current"\`）。`
   )
 }
 
@@ -392,7 +512,7 @@ const MCP_TOOLS = [
   {
     name: 'resolve_worker_model',
     description:
-      'Resolve the active sub-worker model (--agent / --model / --effort) and dispatch policies (--worktree, --keep-open, --setup) from Orca Worker Model Console (7-level precedence including per-chat rules). Call before `orca orchestration worker-start` instead of hardcoding flags. Auto-detects the current chat via ORCA_AGENT_SESSION_ID when `chat` is omitted; if `chatContextMissing: true` is returned (e.g. under Codex or shared MCP), switch to CLI `$(worker-model flags --bot <key> --with-dispatch)` or pass `chat` explicitly. Use `startFlags` when creating a new worktree, or `reuseFlags` alongside `--worktree id:<existing>` when reusing an existing workspace. Always start every new task on the primary model (never pre-emptively pass or carry over fallback=true across tasks after past transient errors such as 503); pass fallback=true ONLY as a single retry for the current task after it actually fails due to primary-engine quota exhaustion or sustained unavailability.',
+      'Resolve the active sub-worker model (--agent / --model / --effort) and dispatch policies (--worktree, --keep-open, --setup) from Orca Worker Model Console (7-level precedence including per-chat rules). Call before `orca orchestration worker-start` instead of hardcoding flags. Auto-detects the current chat via ORCA_AGENT_SESSION_ID when `chat` is omitted; if `chatContextMissing: true` (and `requiresChat: true`) is returned, `startFlags`/`reuseFlags`/`flags` are null (with `chatlessStartFlags`/`chatlessReuseFlags` provided only as explicit chatless context) — switch to CLI `$(worker-model flags --bot <key> --with-dispatch)` or pass an expanded actual chat ID (never pass unexpanded "$ORCA_AGENT_SESSION_ID" in JSON). Use `startFlags` when creating a new worktree, or `reuseFlags` alongside `--worktree id:<existing>` when reusing an existing workspace. Always start every new task on the primary model (never pre-emptively pass or carry over fallback=true across tasks after past transient errors such as 503); pass fallback=true ONLY as a single retry for the current task after it actually fails due to primary-engine quota exhaustion or sustained unavailability.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -402,7 +522,7 @@ const MCP_TOOLS = [
         },
         chat: {
           type: 'string',
-          description: 'Optional chat ID (auto-detected from ORCA_AGENT_SESSION_ID when omitted).'
+          description: 'Optional expanded chat ID (never an unexpanded "$VAR" literal); auto-detected from ORCA_AGENT_SESSION_ID when omitted.'
         },
         fallback: {
           type: 'boolean',
@@ -566,12 +686,23 @@ function executeMcpTool(name, rawArgs) {
 
   if (name === 'resolve_worker_model') {
     const cfg = loadConfig(configPath)
+    const explicitBotArg = typeof args.bot === 'string' && Boolean(args.bot.trim())
     const botId = resolveBotId(args.bot)
-    const { chatId, chatSource } = resolveChatContext(args.chat)
+    const { chatId, chatSource, explicitChat } = resolveChatContext(args.chat, { rejectEmpty: true })
+    if (explicitChat) {
+      if (!botId) {
+        throw new Error('Explicit `chat` requires a target `bot` (pass `bot` or run inside a bot directory).')
+      }
+      if (explicitBotArg && !isKnownBot(cfg, botId)) {
+        throw new Error(`Unknown bot "${args.bot}". Pass a valid bot key or display name.`)
+      }
+    }
+
     const fallback = args.fallback === true
-    const configuredChatCount = botId ? countEffectiveChatRules(cfg, botId, today) : 0
-    const chatContextMissing = Boolean(botId && !chatId && configuredChatCount > 0)
-    const warning = chatContextMissing ? buildChatContextMissingWarning(botId, configuredChatCount) : null
+    const effectiveChatRuleCount = botId ? countEffectiveChatRules(cfg, botId, today) : 0
+    const configuredChatCount = botId ? countConfiguredChatRules(cfg, botId) : 0
+    const chatContextMissing = Boolean(botId && !chatId && effectiveChatRuleCount > 0)
+    const warning = chatContextMissing ? buildChatContextMissingWarning(botId, effectiveChatRuleCount) : null
 
     const { spec, source } = resolveEffective(cfg, botId, fallback, today, chatId)
     const fb = resolveEffective(cfg, botId, true, today, chatId)
@@ -579,25 +710,34 @@ function executeMcpTool(name, rawArgs) {
     const wt = resolveWorktree(cfg, botId, chatId)
     const ko = resolveKeepOpen(cfg, botId, chatId)
     const st = resolveSetup(cfg, botId, chatId)
-    const flags = formatFlags(spec)
+    const rawFlags = formatFlags(spec)
     const worktreeFlag = formatWorktreeFlag(wt.policy)
     const keepOpenFlag = formatKeepOpenFlag(ko.value)
     const setupFlag = formatSetupFlag(st.policy)
     const dispatchFlags = [worktreeFlag, keepOpenFlag, setupFlag].filter(Boolean).join(' ')
-    const startFlags = [flags, worktreeFlag, keepOpenFlag, setupFlag].filter(Boolean).join(' ')
-    const reuseFlags = [flags, keepOpenFlag].filter(Boolean).join(' ')
+    const rawStartFlags = [rawFlags, worktreeFlag, keepOpenFlag, setupFlag].filter(Boolean).join(' ')
+    const rawReuseFlags = [rawFlags, keepOpenFlag].filter(Boolean).join(' ')
     return {
       bot: botId,
       chatId,
       chatSource,
       chatContextMissing,
+      requiresChat: chatContextMissing,
+      effectiveChatRuleCount,
       configuredChatCount,
       warning,
-      ...(chatContextMissing && botId ? { recommendedCli: `$(worker-model flags --bot ${botId} --with-dispatch)` } : {}),
+      ...(chatContextMissing && botId
+        ? {
+            recommendedCli: `$(worker-model flags --bot ${shellQuote(botId)} --with-dispatch)`,
+            chatlessFlags: rawFlags,
+            chatlessStartFlags: rawStartFlags,
+            chatlessReuseFlags: rawReuseFlags
+          }
+        : {}),
       agent: spec.agent,
       model: spec.model ?? null,
       effort: spec.effort ?? null,
-      flags,
+      flags: chatContextMissing ? null : rawFlags,
       worktree: wt.policy,
       worktreeSource: wt.source,
       worktreeFlag,
@@ -607,9 +747,9 @@ function executeMcpTool(name, rawArgs) {
       setup: st.policy,
       setupSource: st.source,
       setupFlag,
-      dispatchFlags,
-      startFlags,
-      reuseFlags,
+      dispatchFlags: chatContextMissing ? null : dispatchFlags,
+      startFlags: chatContextMissing ? null : rawStartFlags,
+      reuseFlags: chatContextMissing ? null : rawReuseFlags,
       source,
       expires: spec.expires ?? null,
       note: spec.note ?? null,
@@ -629,11 +769,21 @@ function executeMcpTool(name, rawArgs) {
 
   if (name === 'get_worker_model_status') {
     const cfg = loadConfig(configPath)
+    const explicitBotArg = typeof args.bot === 'string' && Boolean(args.bot.trim())
     const botId = resolveBotId(args.bot)
-    const { chatId, chatSource } = resolveChatContext(args.chat)
-    const configuredChatCount = botId ? countEffectiveChatRules(cfg, botId, today) : 0
-    const chatContextMissing = Boolean(botId && !chatId && configuredChatCount > 0)
-    const warning = chatContextMissing ? buildChatContextMissingWarning(botId, configuredChatCount) : null
+    const { chatId, chatSource, explicitChat } = resolveChatContext(args.chat, { rejectEmpty: true })
+    if (explicitChat) {
+      if (!botId) {
+        throw new Error('Explicit `chat` requires a target `bot` (pass `bot` or run inside a bot directory).')
+      }
+      if (explicitBotArg && !isKnownBot(cfg, botId)) {
+        throw new Error(`Unknown bot "${args.bot}". Pass a valid bot key or display name.`)
+      }
+    }
+    const effectiveChatRuleCount = botId ? countEffectiveChatRules(cfg, botId, today) : 0
+    const configuredChatCount = botId ? countConfiguredChatRules(cfg, botId) : 0
+    const chatContextMissing = Boolean(botId && !chatId && effectiveChatRuleCount > 0)
+    const warning = chatContextMissing ? buildChatContextMissingWarning(botId, effectiveChatRuleCount) : null
 
     const global = resolveEffective(cfg, null, false, today)
     const globalWt = resolveWorktree(cfg, null)
@@ -654,6 +804,7 @@ function executeMcpTool(name, rawArgs) {
       const ko = resolveKeepOpen(cfg, b.id, targetChat)
       const st = resolveSetup(cfg, b.id, targetChat)
       const chats = summarizeBotChats(cfg, b.id, today)
+      const effCount = countEffectiveChatRules(cfg, b.id, today)
       return {
         id: b.id,
         name: b.name,
@@ -670,6 +821,8 @@ function executeMcpTool(name, rawArgs) {
         setup: st.policy,
         setupSource: st.source,
         setupFlag: formatSetupFlag(st.policy),
+        configuredChatCount: chats.length,
+        effectiveChatRuleCount: effCount,
         chatRuleCount: chats.length,
         chats
       }
@@ -681,6 +834,9 @@ function executeMcpTool(name, rawArgs) {
       chatId,
       chatSource,
       chatContextMissing,
+      requiresChat: chatContextMissing,
+      effectiveChatRuleCount,
+      configuredChatCount,
       warning,
       global: {
         effective: global.spec,
@@ -708,23 +864,29 @@ function executeMcpTool(name, rawArgs) {
     const explicitBotArg = typeof args.bot === 'string' && Boolean(args.bot.trim())
     const targetBotId = explicitBotArg ? botId : null
 
-    const hasChatArg = args.chat !== undefined && args.chat !== null && args.chat !== ''
+    const hasChatKey = Object.hasOwn(args, 'chat') && args.chat !== undefined && args.chat !== null
     let chatId = null
     let chatSource = 'none'
-    if (hasChatArg) {
+    if (hasChatKey) {
+      const chatCtx = resolveChatContext(args.chat, { requireForCurrent: true, rejectEmpty: true })
       const resolvedBot = explicitBotArg ? botId : detectBotFromCwd()
       if (!resolvedBot) {
         throw new Error('`chat` requires a target `bot` (pass `bot` or run inside a bot directory).')
       }
-      const chatCtx = resolveChatContext(args.chat, { requireForCurrent: true })
       chatId = chatCtx.chatId
       chatSource = chatCtx.chatSource
     }
     const effectiveBotId = chatId ? (explicitBotArg ? botId : detectBotFromCwd()) : targetBotId
 
-    const hasModelUpdate =
-      (typeof args.preset === 'string' && Boolean(args.preset.trim())) ||
-      (typeof args.agent === 'string' && Boolean(args.agent.trim()))
+    const hasPresetArg = typeof args.preset === 'string' && Boolean(args.preset.trim())
+    const hasAgentArg = typeof args.agent === 'string' && Boolean(args.agent.trim())
+    const hasModelOrEffortArg =
+      (typeof args.model === 'string' && Boolean(args.model.trim())) ||
+      (typeof args.effort === 'string' && Boolean(args.effort.trim()))
+    if (hasModelOrEffortArg && !hasAgentArg && !hasPresetArg) {
+      throw new Error('Providing `model` or `effort` requires `agent` (or `preset`).')
+    }
+    const hasModelUpdate = hasPresetArg || hasAgentArg
     const hasWorktreeUpdate = typeof args.worktree === 'string' && Boolean(args.worktree.trim())
     const hasKeepOpenUpdate = typeof args.keepOpen === 'boolean' || (typeof args.keepOpen === 'string' && Boolean(args.keepOpen.trim()))
     const hasSetupUpdate = typeof args.setup === 'string' && Boolean(args.setup.trim())
@@ -899,7 +1061,12 @@ function executeMcpTool(name, rawArgs) {
 
   if (name === 'clear_worker_model_override') {
     const cfg = loadConfig(configPath)
+    const hasBotKey = Object.hasOwn(args, 'bot') && args.bot !== undefined && args.bot !== null
+    const hasChatKey = Object.hasOwn(args, 'chat') && args.chat !== undefined && args.chat !== null
     if (args.all === true) {
+      if (hasBotKey || hasChatKey || args.clearDefault === true) {
+        throw new Error('Cannot combine `all: true` with `bot`, `chat`, or `clearDefault`.')
+      }
       cfg.override = null
       for (const [key, entry] of Object.entries(cfg.bots || {})) {
         if (!isSafeConfigKey(key) || !entry || typeof entry !== 'object') continue
@@ -918,13 +1085,12 @@ function executeMcpTool(name, rawArgs) {
       return { ok: true, cleared: 'all' }
     }
 
-    const hasChatArg = args.chat !== undefined && args.chat !== null && args.chat !== ''
-    if (hasChatArg) {
+    if (hasChatKey) {
+      const { chatId } = resolveChatContext(args.chat, { requireForCurrent: true, rejectEmpty: true })
       const botId = typeof args.bot === 'string' && args.bot.trim() ? resolveBotId(args.bot) : detectBotFromCwd()
       if (!botId) {
         throw new Error('`chat` requires a target `bot` (pass `bot` or run inside a bot directory).')
       }
-      const { chatId } = resolveChatContext(args.chat, { requireForCurrent: true })
       mutateChatConfigEntry(cfg, botId, chatId, (entry) => {
         delete entry.override
         if (args.clearDefault === true) delete entry.default
@@ -1043,7 +1209,10 @@ function parseCliFlags(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const token = argv[i]
     if (token === '--bot' || token === '--chat' || token === '--expires' || token === '--note') {
-      opts[token.slice(2)] = argv[++i] ?? ''
+      if (i + 1 >= argv.length) {
+        throw new Error(`Flag ${token} requires a value.`)
+      }
+      opts[token.slice(2)] = argv[++i]
     } else if (
       token === '--fallback' ||
       token === '--json' ||
@@ -1065,18 +1234,33 @@ function parseCliFlags(argv) {
       opts.expires = token.slice(10)
     } else if (token.startsWith('--note=')) {
       opts.note = token.slice(7)
+    } else if (token.startsWith('--') || (token.startsWith('-') && token.length > 1)) {
+      throw new Error(`Unknown flag "${token}". Run "worker-model --help" for usage.`)
     } else {
       positionals.push(token)
     }
   }
+  if (opts['current-chat'] && opts.chat !== undefined) {
+    throw new Error('Cannot combine --chat and --current-chat.')
+  }
   return { positionals, opts }
 }
 
-function resolveCliReadChatId(opts) {
+function resolveCliReadChatId(opts, cfg) {
+  const wantsChat = Boolean(opts['current-chat'] || opts.chat !== undefined)
+  if (wantsChat) {
+    const explicitBot = typeof opts.bot === 'string' && Boolean(opts.bot.trim())
+    const botId = resolveBotId(opts.bot)
+    if (!botId) {
+      throw new Error('--chat / --current-chat requires --bot <key> (or running inside a bot directory).')
+    }
+    if (explicitBot && !isKnownBot(cfg, botId)) {
+      throw new Error(`Unknown bot "${opts.bot}". Pass a valid bot key or display name.`)
+    }
+  }
   if (opts['current-chat']) return resolveChatContext('current', { requireForCurrent: true })
   if (opts.chat !== undefined) {
-    if (opts.chat === '') assertSafeChatId('')
-    return resolveChatContext(opts.chat, { requireForCurrent: true })
+    return resolveChatContext(opts.chat, { requireForCurrent: true, rejectEmpty: true })
   }
   return resolveChatContext(undefined)
 }
@@ -1084,13 +1268,15 @@ function resolveCliReadChatId(opts) {
 function resolveCliWriteChatTarget(opts) {
   const wantsChat = Boolean(opts['current-chat'] || opts.chat !== undefined)
   if (!wantsChat) return { botId: opts.bot ? resolveBotId(opts.bot) : null, chatId: null }
+  const chatCtx = resolveChatContext(opts['current-chat'] ? 'current' : opts.chat, {
+    requireForCurrent: true,
+    rejectEmpty: true
+  })
   const botId = resolveBotId(opts.bot)
   if (!botId) {
     throw new Error('--chat / --current-chat requires --bot <key> (or running inside a bot directory).')
   }
-  if (!opts['current-chat'] && opts.chat === '') assertSafeChatId('')
-  const { chatId } = resolveChatContext(opts['current-chat'] ? 'current' : opts.chat, { requireForCurrent: true })
-  return { botId, chatId }
+  return { botId, chatId: chatCtx.chatId }
 }
 
 function parseSpecPositionals(positionals, presets) {
@@ -1151,7 +1337,7 @@ export function runCli(argv) {
 
   if (cmd === 'flags') {
     const botId = resolveBotId(opts.bot)
-    const { chatId } = resolveCliReadChatId(opts)
+    const { chatId } = resolveCliReadChatId(opts, cfg)
     const { spec } = resolveEffective(cfg, botId, opts.fallback === true, today, chatId)
     const parts = [formatFlags(spec)]
     if (opts['with-dispatch']) {
@@ -1175,7 +1361,7 @@ export function runCli(argv) {
 
   if (cmd === 'dispatch-flags') {
     const botId = resolveBotId(opts.bot)
-    const { chatId } = resolveCliReadChatId(opts)
+    const { chatId } = resolveCliReadChatId(opts, cfg)
     const parts = []
     if (!opts.reuse) {
       const wtFlag = formatWorktreeFlag(resolveWorktree(cfg, botId, chatId).policy)
@@ -1194,7 +1380,7 @@ export function runCli(argv) {
   if (cmd === 'keep-open') {
     if (positionals[0] !== 'set') {
       const botId = resolveBotId(opts.bot)
-      const { chatId } = resolveCliReadChatId(opts)
+      const { chatId } = resolveCliReadChatId(opts, cfg)
       const koFlag = formatKeepOpenFlag(resolveKeepOpen(cfg, botId, chatId).value)
       if (koFlag) process.stdout.write(`${koFlag}\n`)
       return 0
@@ -1243,7 +1429,7 @@ export function runCli(argv) {
   if (cmd === 'setup') {
     if (positionals[0] !== 'set') {
       const botId = resolveBotId(opts.bot)
-      const { chatId } = resolveCliReadChatId(opts)
+      const { chatId } = resolveCliReadChatId(opts, cfg)
       const stFlag = formatSetupFlag(resolveSetup(cfg, botId, chatId).policy)
       if (stFlag) process.stdout.write(`${stFlag}\n`)
       return 0
@@ -1332,7 +1518,7 @@ export function runCli(argv) {
       return 0
     }
     const botId = resolveBotId(opts.bot)
-    const { chatId } = resolveCliReadChatId(opts)
+    const { chatId } = resolveCliReadChatId(opts, cfg)
     const wtFlag = formatWorktreeFlag(resolveWorktree(cfg, botId, chatId).policy)
     if (wtFlag) process.stdout.write(`${wtFlag}\n`)
     return 0
@@ -1340,7 +1526,7 @@ export function runCli(argv) {
 
   if (cmd === 'show') {
     const targetBotId = resolveBotId(opts.bot)
-    const { chatId, chatSource } = resolveCliReadChatId(opts)
+    const { chatId, chatSource } = resolveCliReadChatId(opts, cfg)
     const discovered = discoverLocalBots()
     const knownIds = new Set(discovered.map((b) => b.id))
     const allBots = [...discovered]
@@ -1523,6 +1709,9 @@ export function runCli(argv) {
 
   if (cmd === 'reset') {
     if (opts.all) {
+      if (opts.bot !== undefined || opts.chat !== undefined || opts['current-chat'] || opts.default) {
+        throw new Error('Cannot combine --all with --bot, --chat, --current-chat, or --default.')
+      }
       cfg.override = null
       for (const [k, entry] of Object.entries(cfg.bots || {})) {
         if (!isSafeConfigKey(k) || !entry || typeof entry !== 'object') continue

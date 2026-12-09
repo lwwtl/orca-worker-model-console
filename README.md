@@ -56,7 +56,7 @@ When running multiple Orca Bots that dispatch sub-workers (`orca orchestration w
   6. Per-bot default
   7. Global default
   - `fallback` and dispatch policies (`--worktree`, `--keep-open`, `--setup`) follow `chat` → `bot` → `global`.
-  - **Engine-aware MCP & CLI routing**: Antigravity and Claude Bots inherit `ORCA_AGENT_SESSION_ID` into the MCP process so `resolve_worker_model` detects the active chat automatically; **Codex** only injects `ORCA_AGENT_SESSION_ID` into shell subprocesses, so Codex Bots use CLI `$(worker-model flags --bot <key> --with-dispatch)` (and if an MCP caller omits `chat` without `ORCA_AGENT_SESSION_ID` while chat rules exist, `resolve_worker_model` returns `chatContextMissing: true` with an explicit warning instead of falling back silently).
+  - **Engine-aware MCP & CLI routing**: Antigravity and Claude Bots inherit `ORCA_AGENT_SESSION_ID` into the MCP process so `resolve_worker_model` detects the active chat automatically; **Codex** only injects `ORCA_AGENT_SESSION_ID` into shell subprocesses, so Codex Bots use CLI `$(worker-model flags --bot <key> --with-dispatch)` (if an MCP caller omits `chat` without `ORCA_AGENT_SESSION_ID` while chat rules exist, `resolve_worker_model` returns `requiresChat: true`, `chatContextMissing: true`, `startFlags: null` / `reuseFlags: null`, and moves Bot/global fallback into `chatlessStartFlags` / `chatlessReuseFlags` with an explicit warning; pass `chat: "current"` or the expanded chat ID, never unexpanded `$ORCA_AGENT_SESSION_ID`).
 - **Zero-Dependency Built-in MCP Server (`worker-model`)**: Automatically declared via `contributes.mcpServers` in Orca (`Settings → MCP servers → From plugins`) and auto-synced to `~/.orca/worker-model/mcp.mjs`. Works out of the box on macOS, Linux, and Windows.
 - **One-Click Integration Center (`Settings → Setup`)**:
   - **Bot `SOUL.md` Managed Rules**: Versioned HTML marker blocks with live preview, one-click batch upgrade/wire for all online Bots, and clean removal without touching existing rules.
@@ -93,7 +93,7 @@ Once enabled, the `worker-model` MCP server exposes four tools directly to your 
 
 | Tool | Purpose |
 | --- | --- |
-| `resolve_worker_model` | Resolve the active `--agent / --model / --effort` flags (plus fallback) for a given `bot` / `chat` (auto-reading `ORCA_AGENT_SESSION_ID` when available, and returning `chatContextMissing: true` with a warning if env is absent while chat rules exist). Always starts new tasks on the primary model; `fallback=true` is strictly for single-task retry on quota exhaustion or sustained unavailability. |
+| `resolve_worker_model` | Resolve the active `--agent / --model / --effort` flags (plus fallback) for a given `bot` / `chat` (auto-reading `ORCA_AGENT_SESSION_ID`, or returning `requiresChat: true`, `chatContextMissing: true`, and `startFlags: null` if env is absent while chat rules exist; never pass unexpanded `$VAR`). Always starts new tasks on the primary model; `fallback=true` is strictly for single-task retry on quota exhaustion or sustained unavailability. |
 | `get_worker_model_status` | Inspect active global model, default, fallback, overrides, presets, per-bot effective models, and per-chat rules. |
 | `set_worker_model` | Switch global, per-bot, or per-chat (`chat: "<id>"` or `"current"`) model with `scope`: `"today"`, `"date"`, `"locked"`, or `"default"`, or by `preset`, plus dispatch policies. |
 | `clear_worker_model_override` | Clear global override, a single Bot or Chat override (optionally its default), or all overrides at once. |

@@ -86,6 +86,10 @@ type DiscoveryResult = { bots: RawDiscoveredBot[]; agents: DiscoveredAgent[]; wa
 let discovery: Promise<DiscoveryResult> | null = null
 const botChatsCache = new Map<string, { result: BotChatsResult; fetchedAt: number }>()
 const botChatsInFlight = new Map<string, Promise<BotChatsResult>>()
+const botChatsSeq = new Map<string, number>()
+let botChatsEpoch = 0
+let configWriteQueue: Promise<void> = Promise.resolve()
+let suppressWatcherUntil = 0
 let watcher: FSWatcher | null = null
 let watchTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -569,6 +573,7 @@ function startConfigWatcher(orca: OrcaWorkerApi): void {
   try {
     watcher = watch(dir, (_event, filename) => {
       if (filename && filename !== targetName) return
+      if (Date.now() < suppressWatcherUntil) return
       if (watchTimer) clearTimeout(watchTimer)
       watchTimer = setTimeout(() => {
         void publish(orca).catch((err) => orca.log(`配置文件变更刷新失败: ${String(err)}`))
@@ -577,6 +582,24 @@ function startConfigWatcher(orca: OrcaWorkerApi): void {
   } catch (err) {
     orca.log(`无法监听配置文件变更: ${String(err)}`)
   }
+}
+
+function enqueueConfigWrite<T>(fn: () => Promise<T>): Promise<T> {
+  const next = configWriteQueue.then(fn, fn)
+  configWriteQueue = next.then(
+    () => undefined,
+    () => undefined
+  )
+  return next
+}
+
+function saveConfigFromWorker(config: ReturnType<typeof loadConfig>, configPath: string): void {
+  suppressWatcherUntil = Date.now() + 300
+  if (watchTimer) {
+    clearTimeout(watchTimer)
+    watchTimer = null
+  }
+  saveConfig(config, configPath)
 }
 
 function invalidParams(message: string): Error {
@@ -617,7 +640,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   })
 
   orca.panels.handle('state.refresh', async () => {
+    botChatsEpoch += 1
     botChatsCache.clear()
+    botChatsInFlight.clear()
+    botChatsSeq.clear()
     syncMcpRuntime()
     void refreshQuota(orca)
     return publish(orca, true)
@@ -649,6 +675,10 @@ export default function activate(orca: OrcaWorkerApi): void {
       if (inFlight) return inFlight
     }
 
+    const epoch = botChatsEpoch
+    const seq = (botChatsSeq.get(botKey) ?? 0) + 1
+    botChatsSeq.set(botKey, seq)
+
     const fetchPromise = discoverBotChats(bot.botUuid)
       .then(async (fetched): Promise<BotChatsResult> => {
         const result: BotChatsResult = {
@@ -659,13 +689,16 @@ export default function activate(orca: OrcaWorkerApi): void {
           cachedAt: Date.now(),
           error: fetched.error
         }
-        if (!fetched.error) {
+        const isLatest = epoch === botChatsEpoch && botChatsSeq.get(botKey) === seq
+        if (!fetched.error && isLatest) {
           botChatsCache.set(botKey, { result, fetchedAt: result.cachedAt })
-          // 仅当已配置聊天的 title 实际发生变化时才静默同步写盘，不主动删除已关闭/历史聊天配置
-          const configPath = getConfigPath()
-          const current = loadConfig(configPath, agents)
-          const existingChats = current.bots[botKey]?.chats
-          if (existingChats) {
+          // 串行化读改写并在仅标题实际变化时才写盘，抑制自身 watcher 重复推送
+          await enqueueConfigWrite(async () => {
+            if (epoch !== botChatsEpoch || botChatsSeq.get(botKey) !== seq) return
+            const configPath = getConfigPath()
+            const current = loadConfig(configPath, agents)
+            const existingChats = current.bots[botKey]?.chats
+            if (!existingChats) return
             const changedTitles: Record<string, string> = {}
             for (const chat of fetched.chats) {
               const cfgEntry = Object.hasOwn(existingChats, chat.id) ? existingChats[chat.id] : undefined
@@ -675,10 +708,10 @@ export default function activate(orca: OrcaWorkerApi): void {
             }
             if (Object.keys(changedTitles).length > 0) {
               const next = applyConfigAction(current, { type: 'syncChatTitles', botKey, titles: changedTitles }, todayIso())
-              saveConfig(next, configPath)
+              saveConfigFromWorker(next, configPath)
               await publish(orca)
             }
-          }
+          })
         }
         return result
       })
@@ -881,12 +914,14 @@ export default function activate(orca: OrcaWorkerApi): void {
       unwireBotSoulFile(action.botKey, activeLocale())
       return publish(orca, true)
     }
-    const configPath = getConfigPath()
-    const { agents } = await ensureDiscovery(orca, false)
-    const current = loadConfig(configPath, agents)
-    const next = applyConfigAction(current, action, todayIso())
-    saveConfig(next, configPath)
-    return publish(orca)
+    return enqueueConfigWrite(async () => {
+      const configPath = getConfigPath()
+      const { agents } = await ensureDiscovery(orca, false)
+      const current = loadConfig(configPath, agents)
+      const next = applyConfigAction(current, action, todayIso())
+      saveConfigFromWorker(next, configPath)
+      return publish(orca)
+    })
   })
 
   startConfigWatcher(orca)
@@ -922,8 +957,12 @@ export function deactivate(): void {
     watcher = null
   }
   discovery = null
+  botChatsEpoch += 1
   botChatsCache.clear()
   botChatsInFlight.clear()
+  botChatsSeq.clear()
+  configWriteQueue = Promise.resolve()
+  suppressWatcherUntil = 0
   initStoragePromise = null
   updatedFromVersion = null
   mcpRuntimeUpdated = false

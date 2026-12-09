@@ -1,21 +1,24 @@
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
-import type {
-  BotOverrideConfig,
-  ChatOverrideConfig,
-  ConfigAction,
-  DiscoveredAgent,
-  ModelSpec,
-  OverrideMode,
-  OverrideScopeConfig,
-  OverrideSpec,
-  ResolutionSource,
-  ScopeLevel,
-  SetupPolicy,
-  WorkerModelConfig,
-  WorktreePolicy
+import {
+  shortModelLabel,
+  type BotOverrideConfig,
+  type ChatOverrideConfig,
+  type ConfigAction,
+  type DiscoveredAgent,
+  type ModelSpec,
+  type OverrideMode,
+  type OverrideScopeConfig,
+  type OverrideSpec,
+  type ResolutionSource,
+  type ScopeLevel,
+  type SetupPolicy,
+  type WorkerModelConfig,
+  type WorktreePolicy
 } from './protocol.ts'
+
+export { shortModelLabel }
 
 export const DEFAULT_CONFIG: WorkerModelConfig = {
   version: 1,
@@ -63,7 +66,15 @@ export function isSafeConfigKey(raw: unknown): raw is string {
 export function assertSafeChatId(raw: unknown): string {
   if (typeof raw !== 'string') throw new Error('无效的聊天 ID。')
   const trimmed = raw.trim()
-  if (!trimmed || raw !== trimmed || /\s/.test(raw) || /[\u0000-\u001f\u007f]/.test(raw) || FORBIDDEN_CONFIG_KEYS.has(trimmed)) {
+  if (
+    !trimmed ||
+    raw !== trimmed ||
+    /\s/.test(raw) ||
+    /[\u0000-\u001f\u007f]/.test(raw) ||
+    FORBIDDEN_CONFIG_KEYS.has(trimmed) ||
+    trimmed.startsWith('$') ||
+    trimmed.includes('${')
+  ) {
     throw new Error(`无效的聊天 ID [${String(raw)}]。`)
   }
   return trimmed
@@ -363,7 +374,16 @@ export function normalizeConfig(raw: unknown, seed: WorkerModelConfig = cloneDef
       if (entry.chats && typeof entry.chats === 'object') {
         const chats: Record<string, ChatOverrideConfig> = {}
         for (const [rawChatId, chatVal] of Object.entries(entry.chats as Record<string, unknown>)) {
-          if (!isSafeConfigKey(rawChatId) || /\s/.test(rawChatId) || !chatVal || typeof chatVal !== 'object') continue
+          if (
+            !isSafeConfigKey(rawChatId) ||
+            /\s/.test(rawChatId) ||
+            rawChatId.startsWith('$') ||
+            rawChatId.includes('${') ||
+            !chatVal ||
+            typeof chatVal !== 'object'
+          ) {
+            continue
+          }
           const chatRec = chatVal as Record<string, unknown>
           const normalizedChat: ChatOverrideConfig = normalizeScopeFields(chatRec)
           if (!chatEntryHasFields(normalizedChat)) continue
@@ -809,9 +829,4 @@ export function applyConfigAction(
       return next
     }
   }
-}
-
-export function shortModelLabel(spec: ModelSpec): string {
-  const model = spec.model || spec.agent
-  return model.replace(/^cc2\//, '').replace(/^magpie\//, '')
 }
